@@ -57,7 +57,7 @@ HI = torch.tensor([1.75, 1.4, 2.7, 1.9, G_MAX])      # shoulder lifts to 80 deg:
 RATE = torch.tensor([0.15, 0.15, 0.18, 0.3, 0.025])   # rad/step; slower than before for the longer arm (tip ~1.4 m/s)   # per step
 # ---- things ---------------------------------------------------------------------------------------
 BALL_R = float(os.environ.get("BALL_R", "0.035"))   # 0.035 = 2-3 px far away in 64 px eyes; 0.05 doubles its area
-B_IN, B_WALL, B_H = max(0.07, float(os.environ.get("BALL_R", "0.035")) + 0.035), 0.01, 0.05        # basket inner half size, wall thickness, height
+B_IN, B_WALL, B_H = float(os.environ.get("B_IN", "0")) or max(0.07, float(os.environ.get("BALL_R", "0.035")) + 0.035), 0.01, 0.05        # basket inner half size, wall thickness, height
 BALL_E = 1.0                 # a ball in the basket fills the tank (0.4 paid less than fetching it cost; at 0.7 a scripted arm only broke even)
 DRAIN = 1 / 600              # per step (60 s from full, resting)
 EFFORT = 0.001               # extra drain at full joint speed (all joints)
