@@ -61,6 +61,7 @@ B_IN, B_WALL, B_H = float(os.environ.get("B_IN", "0")) or max(0.07, float(os.env
 BALL_E = 1.0                 # a ball in the basket fills the tank (0.4 paid less than fetching it cost; at 0.7 a scripted arm only broke even)
 DRAIN = 1 / 600              # per step (60 s from full, resting)
 EFFORT = 0.001               # extra drain at full joint speed (all joints)
+R_DEAD = float(os.environ.get("R_DEAD", "0"))   # a loose ball resting closer than this to the base (out of the claw's reach) is swept away and a new one appears (0 = off)
 CLAW_EFFORT = float(os.environ.get("CLAW_EFFORT", "0"))   # extra drain per step at a full claw squeeze/pull (|claw muscle| = 1); 0 = the claw is free
 GRAV, REST, ROLL = 9.81, 0.35, 2.5
 P_HELD_OVER = float(os.environ.get("P_HELD_OVER", "0.2"))   # life starts: ball in the claw above the basket
@@ -619,6 +620,11 @@ class World:
         self.score_t = (self.score_t - 1).clamp(min=0)
         # a ball dropped off the table is lost: a new one appears; also a new ball after scoring
         lost = ~self.held & (self.ball[:, 2] < -0.1) & (self.score_t == 0)
+        if R_DEAD > 0:
+            # the arm can't bend down to a ball beside its own foot (grip reach ~20 cm, hand straight down);
+            # a ball that comes to rest there is out of play, like one that fell off the table
+            r_b = (self.ball[:, :2] - torch.tensor(BASE, device=dev)).norm(dim=-1)
+            lost = lost | (~self.held & (r_b < R_DEAD) & (self.bv.norm(dim=-1) < 0.05) & (self.ball[:, 2] < BALL_R + 0.01) & (self.score_t == 0))
         idx = (due | lost).nonzero().squeeze(-1)
         if len(idx):
             self._new_ball(idx)
