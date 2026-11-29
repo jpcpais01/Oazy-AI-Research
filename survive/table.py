@@ -71,6 +71,7 @@ assert not (N_BALLS > 1 and os.environ.get("LOST_WAIT", "0") not in ("", "0")), 
 REFILL = tuple(int(round(float(x) / 0.1)) for x in _rf.split(",")) if _rf else None
 BASKET_MOVE = os.environ.get("BASKET_MOVE", "0") == "1"   # after each score the basket also moves to a new random spot
 LANG_TABLE = os.environ.get("LANG_TABLE", "/workspace/oazy_runs/lang_table.pt")
+LANG_LIE = os.environ.get("LANG_LIE", "0") == "1"        # test only: it hears the name of the OTHER object (food still from the asked one) -> does it listen?
 LANG_SPLIT = os.environ.get("LANG_SPLIT", "train")      # what test worlds say: train | words (unseen words) | combo (unseen objects)
 lang_table_names = (["red", "green", "blue", "yellow", "purple"], ["ball", "cube"])
 OBJ_COLS = [(1.0, 0.22, 0.12), (0.15, 0.72, 0.22), (0.18, 0.32, 1.0), (1.0, 0.88, 0.12), (0.62, 0.22, 0.85)]   # red green blue yellow purple
@@ -584,6 +585,12 @@ class World:
         ph = self.ph_idx[sp, c, sh, j]
         self.tcol[idx], self.tshp[idx], self.phrase[idx] = c, sh, ph
         self.instr[idx] = self.lang_vec[ph]
+        if LANG_LIE and self.mode.name != "train":
+            c2 = self.ocol[idx].gather(1, (1 - k)[:, None]).squeeze(1).clamp(min=0)
+            s2 = self.oshp[idx].gather(1, (1 - k)[:, None]).squeeze(1)
+            n2 = self.ph_n[0, c2, s2].clamp(min=1)
+            j2 = (self._rand(n) * n2.float()).long().clamp(max=n2 - 1)
+            self.instr[idx] = self.lang_vec[self.ph_idx[0, c2, s2, j2]]
 
     def target_pos(self):
         """Where the asked-for object is (for the scripted examples and the viewer)."""
