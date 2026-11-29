@@ -61,6 +61,7 @@ B_IN, B_WALL, B_H = float(os.environ.get("B_IN", "0")) or max(0.07, float(os.env
 BALL_E = 1.0                 # a ball in the basket fills the tank (0.4 paid less than fetching it cost; at 0.7 a scripted arm only broke even)
 DRAIN = 1 / 600              # per step (60 s from full, resting)
 EFFORT = 0.001               # extra drain at full joint speed (all joints)
+BASKET_MOVE = os.environ.get("BASKET_MOVE", "0") == "1"   # after each score the basket also moves to a new random spot
 LOST_WAIT = int(float(os.environ.get("LOST_WAIT", "0")) / 0.1)   # seconds before a lost ball (off the table / dead spot) is replaced (0 = at once)
 R_DEAD = float(os.environ.get("R_DEAD", "0"))   # a loose ball resting closer than this to the base (out of the claw's reach) is swept away and a new one appears (0 = off)
 CLAW_EFFORT = float(os.environ.get("CLAW_EFFORT", "0"))   # extra drain per step at a full claw squeeze/pull (|claw muscle| = 1); 0 = the claw is free
@@ -638,6 +639,21 @@ class World:
             self.ball = torch.where(hide[:, None], torch.tensor([0.5, 0.5, -1.0], device=dev).expand_as(self.ball), self.ball)
             self.bv = torch.where(hide[:, None], torch.zeros_like(self.bv), self.bv)
             lost = back
+        if BASKET_MOVE:
+            di = due.nonzero().squeeze(-1)
+            if len(di):
+                far = self.mode.far
+                old_b = self.basket[di].clone()
+                keep = torch.ones(len(di), dtype=torch.bool, device=dev)
+                for _ in range(6):        # a spot where the basket walls don't land on the arm
+                    if not keep.any():
+                        break
+                    ki = di[keep]
+                    self.basket[ki] = self._reach_xy(len(ki), 0.50 if far else 0.32, 0.82 if far else 0.70, 1.3)
+                    ok = self._ok(self.q[ki], ki)
+                    keep[keep.clone()] = ~ok
+                if keep.any():
+                    self.basket[di[keep]] = old_b[keep]
         idx = (due | lost).nonzero().squeeze(-1)
         if len(idx):
             self._new_ball(idx)
