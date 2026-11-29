@@ -61,6 +61,7 @@ B_IN, B_WALL, B_H = float(os.environ.get("B_IN", "0")) or max(0.07, float(os.env
 BALL_E = 1.0                 # a ball in the basket fills the tank (0.4 paid less than fetching it cost; at 0.7 a scripted arm only broke even)
 DRAIN = 1 / 600              # per step (60 s from full, resting)
 EFFORT = 0.001               # extra drain at full joint speed (all joints)
+LOST_WAIT = int(float(os.environ.get("LOST_WAIT", "0")) / 0.1)   # seconds before a lost ball (off the table / dead spot) is replaced (0 = at once)
 R_DEAD = float(os.environ.get("R_DEAD", "0"))   # a loose ball resting closer than this to the base (out of the claw's reach) is swept away and a new one appears (0 = off)
 CLAW_EFFORT = float(os.environ.get("CLAW_EFFORT", "0"))   # extra drain per step at a full claw squeeze/pull (|claw muscle| = 1); 0 = the claw is free
 GRAV, REST, ROLL = 9.81, 0.35, 2.5
@@ -285,6 +286,7 @@ class World:
         self.dead = z(B, dt=torch.bool)
         self.cause = z(B, dt=torch.long)
         self.dying = z(B, dt=torch.long)
+        self.lost_t = z(B, dt=torch.long)              # >0: the ball was lost, a new one comes when this runs out
         self.score_t = z(B, dt=torch.long)             # >0: the ball sits in the basket, a new one soon
         self.held_d = min(HELD_D, 0.03) if (HELD_GROW and self.mode.name == "train") else HELD_D                          # basket distance for "over" starts (HELD_GROW: training widens it as it succeeds)
         self.near = NEAR if self.mode.name == "train" else 0.0     # balls beside the basket (train worlds only, so tests stay comparable; training may fade it)
@@ -347,6 +349,7 @@ class World:
         self.dead[idx] = False
         self.cause[idx] = 0
         self.score_t[idx] = 0
+        self.lost_t[idx] = 0
         self.touch[idx] = 0
         jit = lambda *s: 1 + (self._rand(n, *s) * 2 - 1) * 0.08
         self.ball_col[idx] = torch.tensor([1.0, 0.25, 0.12], device=dev) * jit(3)
@@ -625,6 +628,16 @@ class World:
             # a ball that comes to rest there is out of play, like one that fell off the table
             r_b = (self.ball[:, :2] - torch.tensor(BASE, device=dev)).norm(dim=-1)
             lost = lost | (~self.held & (r_b < R_DEAD) & (self.bv.norm(dim=-1) < 0.05) & (self.ball[:, 2] < BALL_R + 0.01) & (self.score_t == 0))
+        if LOST_WAIT > 0:
+            # a lost ball is really gone for a while: it waits under the table, out of sight, then a new one comes
+            waiting = self.lost_t > 0
+            back = self.lost_t == 1
+            fresh = lost & ~waiting
+            self.lost_t = torch.where(fresh, torch.full_like(self.lost_t, LOST_WAIT), (self.lost_t - 1).clamp(min=0))
+            hide = fresh | (waiting & ~back)
+            self.ball = torch.where(hide[:, None], torch.tensor([0.5, 0.5, -1.0], device=dev).expand_as(self.ball), self.ball)
+            self.bv = torch.where(hide[:, None], torch.zeros_like(self.bv), self.bv)
+            lost = back
         idx = (due | lost).nonzero().squeeze(-1)
         if len(idx):
             self._new_ball(idx)
