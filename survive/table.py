@@ -61,6 +61,10 @@ B_IN, B_WALL, B_H = float(os.environ.get("B_IN", "0")) or max(0.07, float(os.env
 BALL_E = 1.0                 # a ball in the basket fills the tank (0.4 paid less than fetching it cost; at 0.7 a scripted arm only broke even)
 DRAIN = 1 / 600              # per step (60 s from full, resting)
 EFFORT = 0.001               # extra drain at full joint speed (all joints)
+N_BALLS = int(os.environ.get("N_BALLS", "1"))   # balls on the table at once (1 or 2)
+_rf = os.environ.get("REFILL", "1,3" if N_BALLS > 1 else "")   # after a score, a new ball comes in REFILL "lo,hi" seconds (random); "" = the old fixed 1.1 s
+assert not (N_BALLS > 1 and os.environ.get("LOST_WAIT", "0") not in ("", "0")), "LOST_WAIT is single-ball only"
+REFILL = tuple(int(round(float(x) / 0.1)) for x in _rf.split(",")) if _rf else None
 BASKET_MOVE = os.environ.get("BASKET_MOVE", "0") == "1"   # after each score the basket also moves to a new random spot
 LOST_WAIT = int(float(os.environ.get("LOST_WAIT", "0")) / 0.1)   # seconds before a lost ball (off the table / dead spot) is replaced (0 = at once)
 R_DEAD = float(os.environ.get("R_DEAD", "0"))   # a loose ball resting closer than this to the base (out of the claw's reach) is swept away and a new one appears (0 = off)
@@ -278,6 +282,10 @@ class World:
         self.qv = z(B, 5)                               # the arm's real motion last step
         self.m = z(B, 5)                                # muscle activation (follows the command with a lag)
         self.ball, self.bv = z(B, 3), z(B, 3)
+        # N_BALLS 2: a second ball. Slot 1 (self.ball) is always the one the claw can grasp: the one nearest the claw
+        # while nothing is held (the two swap slots then); slot 2 is a loose ball with the same physics, pushed by the arm.
+        self.ball2, self.bv2 = z(B, 3), z(B, 3)
+        self.score2_t = z(B, dt=torch.long)
         self.held = z(B, dt=torch.bool)
         self.hold_off = torch.tensor(GRIP_OFF, device=dev).expand(B, 3).clone()   # the held ball in the claw's frame
         self.basket = z(B, 2)
@@ -351,6 +359,9 @@ class World:
         self.cause[idx] = 0
         self.score_t[idx] = 0
         self.lost_t[idx] = 0
+        if N_BALLS > 1:
+            self.score2_t[idx] = 0
+            self._new_ball(idx, slot=2)
         self.touch[idx] = 0
         jit = lambda *s: 1 + (self._rand(n, *s) * 2 - 1) * 0.08
         self.ball_col[idx] = torch.tensor([1.0, 0.25, 0.12], device=dev) * jit(3)
@@ -360,8 +371,8 @@ class World:
         self.arm_col[idx] = torch.tensor([0.22, 0.26, 0.45], device=dev) * jit(3)   # dark blue: stands out on the beige table (light grey nearly vanished)
         self._sense()
 
-    def _new_ball(self, idx, start=False):
-        """Place a ball for envs idx: on the table, under the claw, or (life start) in the claw."""
+    def _new_ball(self, idx, start=False, slot=1):
+        """Place a ball for envs idx: on the table, under the claw, or (life start) in the claw. slot 2: the second ball."""
         n, dev = len(idx), self.dev
         u = self._rand(n)
         cur = self.mode.curriculum
@@ -381,13 +392,18 @@ class World:
             b = self.basket[idx]
             self.basket[idx] = torch.where(ok_over[:, None], gxy, b)
         xy = self._reach_xy(n, 0.25, 0.85, 1.4)
-        # keep loose balls out of the basket footprint
-        for _ in range(4):
+        other = None
+        if N_BALLS > 1:
+            other = (self.ball if slot == 2 else self.ball2)[idx, :2]
+        # keep loose balls out of the basket footprint (and off the other ball)
+        for _ in range(6):
             inb = ((xy - self.basket[idx]).abs() < B_IN + B_WALL + BALL_R + 0.02).all(-1)
+            if other is not None:
+                inb = inb | ((xy - other).norm(dim=-1) < 2 * BALL_R + 0.03)
             if not inb.any():
                 break
             xy = torch.where(inb[:, None], self._reach_xy(n, 0.25, 0.85, 1.4), xy)
-        if cur and not start:
+        if cur and not start and slot == 1:
             under = (self._rand(n) < P_UNDER) & (P["grip"][:, 2] > 0.02)
             gxy = P["grip"][:, :2].clamp(0.05, L - 0.05)
             inb = ((gxy - self.basket[idx]).abs() < B_IN + B_WALL + BALL_R + 0.02).all(-1)
@@ -403,6 +419,10 @@ class World:
             ok = (self._rand(n) < self.near) & (r > 0.25) & (r < 0.85) & (nxy > 0.08).all(-1) & (nxy < L - 0.08).all(-1)
             xy = torch.where(ok[:, None], nxy, xy)
         pos = torch.cat([xy, torch.full((n, 1), BALL_R, device=dev)], -1)
+        if slot == 2:
+            self.ball2[idx] = pos
+            self.bv2[idx] = 0
+            return
         if start and cur and P_AROUND > 0:
             # the open claw already around the ball on the table (if that pose is reachable and clear)
             around = (u >= P_HELD_OVER + P_HELD) & (u < P_HELD_OVER + P_HELD + P_AROUND)
@@ -473,10 +493,23 @@ class World:
         return ok
 
     # ------------------------------------------------------------------ step
+    def _swap(self, sw):
+        """Swap the two balls' slots where sw (nothing held there)."""
+        s3 = sw[:, None]
+        self.ball, self.ball2 = torch.where(s3, self.ball2, self.ball), torch.where(s3, self.ball, self.ball2)
+        self.bv, self.bv2 = torch.where(s3, self.bv2, self.bv), torch.where(s3, self.bv, self.bv2)
+        self.score_t, self.score2_t = torch.where(sw, self.score2_t, self.score_t), torch.where(sw, self.score_t, self.score2_t)
+
     def step(self, a):
         B, dev = self.B, self.dev
         a = a.clamp(-1, 1)
         alive = ~self.dead
+        if N_BALLS > 1:
+            # the graspable slot is the ball nearest the claw (a ball waiting in the basket counts as far away)
+            gr = fk(self.q)["grip"]
+            d1 = (self.ball - gr).norm(dim=-1) + 9.0 * (self.score_t > 0) + 9.0 * (self.lost_t > 0)
+            d2 = (self.ball2 - gr).norm(dim=-1) + 9.0 * (self.score2_t > 0)
+            self._swap(~self.held & (d2 < d1))
         # a real muscle can't flip every 0.1 s: activation follows the command with a lag (body, not shaping)
         self.m = self.m + MUSCLE_K * (a - self.m)
         a = self.m
@@ -518,67 +551,91 @@ class World:
             P = fk(q0 + (q1 - q0) * (k / SUB))
             vpl = (P["pl"] - P_prev["pl"]) / h
             vpr = (P["pr"] - P_prev["pr"]) / h
-            p, v = self.ball, self.bv
-            held = self.held
-            # held: the ball rides in the claw
-            gp = held_pos(P, self.hold_off)
-            v_h = (gp - p) / h
-            p_h = gp
-            # free: gravity and motion
-            v = v - torch.tensor([0, 0, GRAV * h], device=dev)
-            p = p + v * h
-            # table
-            on_tab = ((p[:, :2] > 0) & (p[:, :2] < L)).all(-1)
-            low = (p[:, 2] < BALL_R) & on_tab & (p[:, 2] > -0.05)
-            vz = torch.where(low & (v[:, 2] < 0), -REST * v[:, 2], v[:, 2])
-            vz = torch.where(low & (vz.abs() < 0.15), torch.zeros_like(vz), vz)
-            p = torch.cat([p[:, :2], torch.where(low, torch.full_like(p[:, 2], BALL_R), p[:, 2:3].squeeze(-1))[:, None]], -1)
-            roll = torch.where(low, 1 - ROLL * h, torch.ones_like(vz))
-            v = torch.cat([v[:, :2] * roll[:, None], vz[:, None]], -1)
-            # rim
-            for ax in (0, 1):
-                # the rim stops a ball rolling on the table; one carried higher than the rim passes over it
-                # (and falls off the table: lost, a new one appears)
-                rim = p[:, 2] < WALL_H + BALL_R
-                lo_ = rim & (p[:, ax] < BALL_R) & (p[:, ax] > -0.05)
-                hi_ = rim & (p[:, ax] > L - BALL_R) & (p[:, ax] < L + 0.05)
-                pa = torch.where(lo_ | hi_, p[:, ax].clamp(BALL_R, L - BALL_R), p[:, ax])
-                va = torch.where((lo_ & (v[:, ax] < 0)) | (hi_ & (v[:, ax] > 0)), -0.5 * v[:, ax], v[:, ax])
-                p = torch.cat([p[:, :ax], pa[:, None], p[:, ax + 1:]], -1)
-                v = torch.cat([v[:, :ax], va[:, None], v[:, ax + 1:]], -1)
-            p, v = _boxes(p, v, mn, mx)
-            # the plates push the ball (kinematic)
-            ax = (P["hand"], P["side"], P["up"])
-            for side, (c, vp) in enumerate(((P["pl"], vpl), (P["pr"], vpr))):
-                dist, n, loc = obb_contact(p, c, ax, (LF / 2, PT / 2, PW / 2))
-                hit = dist < BALL_R
-                p = torch.where(hit[:, None], p + n * (BALL_R - dist)[:, None], p)
-                vr = v - vp
-                vn = (vr * n).sum(-1)
-                v = torch.where((hit & (vn < 0))[:, None], v - (1 + REST) * vn[:, None] * n, v)
-                near = (dist < BALL_R + 0.004).float() * ((BALL_R + 0.004 - dist) / 0.008).clamp(0.3, 1)
-                inner = loc[:, 1] > 0 if side == 0 else loc[:, 1] < 0     # left plate's inner face looks to +side
-                touch[:, 2 * side] = torch.maximum(touch[:, 2 * side], near * inner.float())
-                on_ball[:, side] |= (near > 0) & inner
-                touch[:, 2 * side + 1] = torch.maximum(touch[:, 2 * side + 1], near * (~inner).float())
-            # the arm's links push it too (no passing through the forearm)
-            lp = link_points(P)                                              # B,K,3
-            d = p[:, None] - lp
-            dist = d.norm(dim=-1).clamp(min=1e-6)
-            hit = dist < BALL_R + LINK_R
-            n = d / dist[..., None]
-            push = (n * (BALL_R + LINK_R - dist).clamp(min=0)[..., None] * hit[..., None]).sum(1)
-            p = p + push
-            nn_ = push / push.norm(dim=-1, keepdim=True).clamp(min=1e-9)
-            vn = (v * nn_).sum(-1)
-            v = torch.where((hit.any(-1) & (vn < 0))[:, None], v - vn[:, None] * nn_, v)
-            # the arm can't shove it into the table, the basket or the post
-            p, v = _boxes(p, v, mn, mx)
-            on_tab = ((p[:, :2] > 0) & (p[:, :2] < L)).all(-1)
-            p = torch.cat([p[:, :2], torch.where(on_tab[:, None], p[:, 2:3].clamp(min=BALL_R), p[:, 2:3])], -1)
-            p = torch.where(held[:, None], p_h, p)
-            v = torch.where(held[:, None], v_h, v)
-            self.ball, self.bv = p, v
+            for slot in ((1, 2) if N_BALLS > 1 else (1,)):
+                if slot == 1:
+                    p, v = self.ball, self.bv
+                    held = self.held
+                else:
+                    p, v = self.ball2, self.bv2
+                    held = torch.zeros_like(self.held)
+                # held: the ball rides in the claw
+                gp = held_pos(P, self.hold_off)
+                v_h = (gp - p) / h
+                p_h = gp
+                # free: gravity and motion
+                v = v - torch.tensor([0, 0, GRAV * h], device=dev)
+                p = p + v * h
+                # table
+                on_tab = ((p[:, :2] > 0) & (p[:, :2] < L)).all(-1)
+                low = (p[:, 2] < BALL_R) & on_tab & (p[:, 2] > -0.05)
+                vz = torch.where(low & (v[:, 2] < 0), -REST * v[:, 2], v[:, 2])
+                vz = torch.where(low & (vz.abs() < 0.15), torch.zeros_like(vz), vz)
+                p = torch.cat([p[:, :2], torch.where(low, torch.full_like(p[:, 2], BALL_R), p[:, 2:3].squeeze(-1))[:, None]], -1)
+                roll = torch.where(low, 1 - ROLL * h, torch.ones_like(vz))
+                v = torch.cat([v[:, :2] * roll[:, None], vz[:, None]], -1)
+                # rim
+                for ax in (0, 1):
+                    # the rim stops a ball rolling on the table; one carried higher than the rim passes over it
+                    # (and falls off the table: lost, a new one appears)
+                    rim = p[:, 2] < WALL_H + BALL_R
+                    lo_ = rim & (p[:, ax] < BALL_R) & (p[:, ax] > -0.05)
+                    hi_ = rim & (p[:, ax] > L - BALL_R) & (p[:, ax] < L + 0.05)
+                    pa = torch.where(lo_ | hi_, p[:, ax].clamp(BALL_R, L - BALL_R), p[:, ax])
+                    va = torch.where((lo_ & (v[:, ax] < 0)) | (hi_ & (v[:, ax] > 0)), -0.5 * v[:, ax], v[:, ax])
+                    p = torch.cat([p[:, :ax], pa[:, None], p[:, ax + 1:]], -1)
+                    v = torch.cat([v[:, :ax], va[:, None], v[:, ax + 1:]], -1)
+                p, v = _boxes(p, v, mn, mx)
+                # the plates push the ball (kinematic)
+                ax = (P["hand"], P["side"], P["up"])
+                for side, (c, vp) in enumerate(((P["pl"], vpl), (P["pr"], vpr))):
+                    dist, n, loc = obb_contact(p, c, ax, (LF / 2, PT / 2, PW / 2))
+                    hit = dist < BALL_R
+                    p = torch.where(hit[:, None], p + n * (BALL_R - dist)[:, None], p)
+                    vr = v - vp
+                    vn = (vr * n).sum(-1)
+                    v = torch.where((hit & (vn < 0))[:, None], v - (1 + REST) * vn[:, None] * n, v)
+                    near = (dist < BALL_R + 0.004).float() * ((BALL_R + 0.004 - dist) / 0.008).clamp(0.3, 1)
+                    inner = loc[:, 1] > 0 if side == 0 else loc[:, 1] < 0     # left plate's inner face looks to +side
+                    touch[:, 2 * side] = torch.maximum(touch[:, 2 * side], near * inner.float())
+                    if slot == 1:
+                        on_ball[:, side] |= (near > 0) & inner
+                    touch[:, 2 * side + 1] = torch.maximum(touch[:, 2 * side + 1], near * (~inner).float())
+                # the arm's links push it too (no passing through the forearm)
+                lp = link_points(P)                                              # B,K,3
+                d = p[:, None] - lp
+                dist = d.norm(dim=-1).clamp(min=1e-6)
+                hit = dist < BALL_R + LINK_R
+                n = d / dist[..., None]
+                push = (n * (BALL_R + LINK_R - dist).clamp(min=0)[..., None] * hit[..., None]).sum(1)
+                p = p + push
+                nn_ = push / push.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+                vn = (v * nn_).sum(-1)
+                v = torch.where((hit.any(-1) & (vn < 0))[:, None], v - vn[:, None] * nn_, v)
+                # the arm can't shove it into the table, the basket or the post
+                p, v = _boxes(p, v, mn, mx)
+                on_tab = ((p[:, :2] > 0) & (p[:, :2] < L)).all(-1)
+                p = torch.cat([p[:, :2], torch.where(on_tab[:, None], p[:, 2:3].clamp(min=BALL_R), p[:, 2:3])], -1)
+                p = torch.where(held[:, None], p_h, p)
+                v = torch.where(held[:, None], v_h, v)
+                if slot == 1:
+                    self.ball, self.bv = p, v
+                else:
+                    self.ball2, self.bv2 = p, v
+            if N_BALLS > 1:
+                # the two balls bump (equal masses, the held one is fixed in the claw)
+                dd = self.ball2 - self.ball
+                dist = dd.norm(dim=-1).clamp(min=1e-6)
+                hit = dist < 2 * BALL_R
+                nb = dd / dist[:, None]
+                pen = (2 * BALL_R - dist).clamp(min=0)[:, None]
+                fr = torch.where(self.held, torch.ones_like(dist), torch.full_like(dist, 0.5))[:, None]
+                self.ball2 = torch.where(hit[:, None], self.ball2 + nb * pen * fr, self.ball2)
+                self.ball = torch.where((hit & ~self.held)[:, None], self.ball - nb * pen * 0.5, self.ball)
+                vrel = ((self.bv2 - self.bv) * nb).sum(-1)
+                bump = hit & (vrel < 0)
+                self.bv2 = torch.where(bump[:, None], self.bv2 - nb * vrel[:, None] * fr, self.bv2)
+                self.bv = torch.where((bump & ~self.held)[:, None], self.bv + nb * vrel[:, None] * 0.5, self.bv)
+                self.ball2, self.bv2 = _boxes(self.ball2, self.bv2, mn, mx)
             P_prev = P
         # plates on the table or basket rim: felt on both faces
         tp = self._arm_points(P)[:, 4:]                                     # plate corners, 4 per plate
@@ -619,9 +676,28 @@ class World:
         inb = ((bl[:, :2] - self.basket).abs() < B_IN).all(-1) & (bl[:, 2] < max(B_H, BALL_R + 0.015)) & ~self.held
         scored = inb & (self.score_t == 0) & alive
         self.energy = torch.where(scored, (self.energy + BALL_E).clamp(max=1.0), self.energy)
-        self.score_t = torch.where(scored, torch.full_like(self.score_t, 12), self.score_t)
+        wait = torch.full_like(self.score_t, 12)
+        if REFILL is not None:
+            wait = REFILL[0] + 1 + (self._rand(B) * (REFILL[1] - REFILL[0] + 1)).long().clamp(max=REFILL[1] - REFILL[0])
+        self.score_t = torch.where(scored, wait, self.score_t)
         due = (self.score_t == 1)
         self.score_t = (self.score_t - 1).clamp(min=0)
+        due2 = torch.zeros_like(due)
+        if N_BALLS > 1:
+            # the second (loose) ball can land in the basket too: it feeds the same
+            b2 = self.ball2
+            inb2 = ((b2[:, :2] - self.basket).abs() < B_IN).all(-1) & (b2[:, 2] < max(B_H, BALL_R + 0.015))
+            sc2 = inb2 & (self.score2_t == 0) & alive
+            self.energy = torch.where(sc2, (self.energy + BALL_E).clamp(max=1.0), self.energy)
+            scored = scored | sc2
+            self.score2_t = torch.where(sc2, wait, self.score2_t)
+            due2 = (self.score2_t == 1)
+            self.score2_t = (self.score2_t - 1).clamp(min=0)
+            lost2 = (b2[:, 2] < -0.1) & (self.score2_t == 0)
+            if R_DEAD > 0:
+                r2 = (b2[:, :2] - torch.tensor(BASE, device=dev)).norm(dim=-1)
+                lost2 = lost2 | ((r2 < R_DEAD) & (self.bv2.norm(dim=-1) < 0.05) & (b2[:, 2] < BALL_R + 0.01) & (self.score2_t == 0))
+            due2 = due2 | lost2
         # a ball dropped off the table is lost: a new one appears; also a new ball after scoring
         lost = ~self.held & (self.ball[:, 2] < -0.1) & (self.score_t == 0)
         if R_DEAD > 0:
@@ -640,7 +716,7 @@ class World:
             self.bv = torch.where(hide[:, None], torch.zeros_like(self.bv), self.bv)
             lost = back
         if BASKET_MOVE:
-            di = due.nonzero().squeeze(-1)
+            di = (due | due2).nonzero().squeeze(-1)
             if len(di):
                 far = self.mode.far
                 old_b = self.basket[di].clone()
@@ -651,12 +727,21 @@ class World:
                     ki = di[keep]
                     self.basket[ki] = self._reach_xy(len(ki), 0.50 if far else 0.32, 0.82 if far else 0.70, 1.3)
                     ok = self._ok(self.q[ki], ki)
+                    for bb, dd_ in ((self.ball, due), (self.ball2, due2)):   # never drop the basket onto a ball that stays
+                        if bb is self.ball2 and N_BALLS < 2:
+                            continue
+                        stay = ~dd_[ki]
+                        ok = ok & ~(stay & ((bb[ki, :2] - self.basket[ki]).abs() < B_IN + B_WALL + BALL_R + 0.02).all(-1))
                     keep[keep.clone()] = ~ok
                 if keep.any():
                     self.basket[di[keep]] = old_b[keep]
         idx = (due | lost).nonzero().squeeze(-1)
         if len(idx):
             self._new_ball(idx)
+        if N_BALLS > 1:
+            i2 = due2.nonzero().squeeze(-1)
+            if len(i2):
+                self._new_ball(i2, slot=2)
 
         # ---- body
         self.energy = self.energy - (DRAIN + EFFORT * effort + CLAW_EFFORT * self.m[:, 4].abs()) * alive
@@ -704,6 +789,8 @@ class World:
             a_, b_ = c - P["hand"] * (LF / 2), c + P["hand"] * (LF / 2)
             chain(a_, b_, 5, PT * 1.2, plate_col)
         beads.append(self.ball); rad.append(BALL_R); col.append(self.ball_col)
+        if N_BALLS > 1:
+            beads.append(self.ball2); rad.append(BALL_R); col.append(self.ball_col)
         xyz = torch.stack(beads, 1)
         sph_r = torch.tensor(rad, device=dev).expand(B, len(rad))
         return dict(pos=self.pos, head=self.head, pitch=self.pitch, amin=amin, amax=amax, acol=acol, glow=glow,
