@@ -476,7 +476,7 @@ footer,footer .caps{color:var(--ink-3)}
       <div class="ph"><h2 id="mapH">From <em>above</em></h2><span class="caps" id="mapSc">11.3 m</span></div>
       <p class="note" id="mapNoteT" hidden>Its table in 3D, to scale, live. It never sees this: it only has the two eyes on its tall head (blue haze: where they look). A plate turns pink when it touches something; the ball glows while held.</p>
       <p class="note" id="mapNote">Our view of its world. It never sees this. The faint line is where it has been this life; the thin coloured lines are 16 futures it dreams, coloured by how good each feels (white dot: a dream that ends in the light). <span id="pathErr"></span></p>
-      <div class="mapwrap"><div class="mapbox" id="mapBox"><canvas id="map"></canvas><canvas id="t3d"></canvas><span class="t3cap" id="t3cap" hidden></span><span class="t3hint" id="t3hint" hidden>drag to turn · pinch or scroll to zoom</span><button class="t3reset" id="t3reset" type="button" hidden>reset view</button><span class="compass">N</span></div></div>
+      <div class="mapwrap"><div class="mapbox" id="mapBox"><canvas id="map"></canvas><canvas id="t3d"></canvas><span class="t3cap" id="t3cap" hidden></span><form id="sayBox" hidden style="position:absolute;left:10px;bottom:10px;right:10px;display:flex;gap:6px" onsubmit="event.preventDefault();const v=$('sayIn').value.trim();if(v)fetch('/api/say?text='+encodeURIComponent(v));$('sayIn').value=''"><input id="sayIn" placeholder="tell it what to bring… (e.g. put the crimson block in the basket)" style="flex:1;font:500 12px var(--mono);padding:7px 10px;border-radius:999px;border:1px solid var(--glass-edge);background:rgba(0,0,0,.45);color:#fff"><button style="font:500 11px var(--mono);border-radius:999px;padding:6px 12px;border:1px solid var(--glass-edge);background:rgba(255,255,255,.1);color:#fff">say</button></form><span class="t3hint" id="t3hint" hidden>drag to turn · pinch or scroll to zoom</span><button class="t3reset" id="t3reset" type="button" hidden>reset view</button><span class="compass">N</span></div></div>
       <div class="legend" id="lgT" hidden>
         <span><i style="background:#5866d6"></i>arm and claw</span>
         <span><i style="background:#ff5f8a"></i>plate touching</span>
@@ -771,15 +771,19 @@ function draw3D(s,tnow){
     c.lineCap='round';c.strokeStyle='#2b3170';c.lineWidth=wd;c.beginPath();c.moveTo(p[0],p[1]);c.lineTo(q[0],q[1]);c.stroke();
     c.strokeStyle='#5866d6';c.lineWidth=wd*.6;c.beginPath();c.moveTo(p[0],p[1]);c.lineTo(q[0],q[1]);c.stroke()}})}
   // the ball
-  {const bl=T.ball;items.push({z:P(bl)[2],d:()=>{const q=P(bl),rr=T.ball_r*F/q[2];c.save();c.shadowColor='#ff6a3d';c.shadowBlur=T.held?26:8;
+  if(T.objs){T.objs.forEach(o=>{const b=o.p;if(b[2]<-0.05)return;items.push({z:P(b)[2],d:()=>{const q=P(b),rr=T.ball_r*F/q[2];c.save();c.shadowColor=o.c;c.shadowBlur=o.asked?18:6;c.fillStyle=o.c;
+     c.beginPath();if(o.cube)c.rect(q[0]-rr*.85,q[1]-rr*.85,rr*1.7,rr*1.7);else c.arc(q[0],q[1],rr,0,7);c.fill();
+     if(o.asked){c.strokeStyle='rgba(255,255,255,.8)';c.lineWidth=1.4;c.beginPath();c.arc(q[0],q[1],rr*1.7+Math.sin(tnow/200)*1.5,0,7);c.stroke()}c.restore()}})})}
+  else{const bl=T.ball;items.push({z:P(bl)[2],d:()=>{const q=P(bl),rr=T.ball_r*F/q[2];c.save();c.shadowColor='#ff6a3d';c.shadowBlur=T.held?26:8;
      const g=c.createRadialGradient(q[0]-rr*.35,q[1]-rr*.4,rr*.05,q[0],q[1],rr);g.addColorStop(0,'#ffd2b8');g.addColorStop(.35,'#ff6a3d');g.addColorStop(1,'#a8240f');
      c.fillStyle=g;c.beginPath();c.arc(q[0],q[1],rr,0,7);c.fill();c.restore();
      if(T.held){c.strokeStyle='rgba(255,210,184,.6)';c.lineWidth=1.2;c.beginPath();c.arc(q[0],q[1],rr*1.6+Math.sin(tnow/200)*1.5,0,7);c.stroke()}}})}
-  if(T.ball2){const b2=T.ball2;if(b2[2]>-0.05)items.push({z:P(b2)[2],d:()=>{const q=P(b2),rr=T.ball_r*F/q[2];c.save();c.shadowColor='#ff6a3d';c.shadowBlur=8;
+  if(T.ball2&&!T.objs){const b2=T.ball2;if(b2[2]>-0.05)items.push({z:P(b2)[2],d:()=>{const q=P(b2),rr=T.ball_r*F/q[2];c.save();c.shadowColor='#ff6a3d';c.shadowBlur=8;
      const g=c.createRadialGradient(q[0]-rr*.35,q[1]-rr*.4,rr*.05,q[0],q[1],rr);g.addColorStop(0,'#ffd2b8');g.addColorStop(.35,'#ff6a3d');g.addColorStop(1,'#a8240f');
      c.fillStyle=g;c.beginPath();c.arc(q[0],q[1],rr,0,7);c.fill();c.restore()}})}
   items.sort((a,b)=>b.z-a.z).forEach(it=>it.d());
-  $('t3cap').textContent=`claw ${Math.round(T.claw*100)}% open${T.held?' · holding the ball':''}`}
+  $('t3cap').textContent=(T.say?`hears: “${T.say}” · `:'')+`claw ${Math.round(T.claw*100)}% open${T.held?' · holding':''}`;
+  $('sayBox').hidden=!T.objs}
 
 /* creature two (old 2D drawing, kept for reference): one drawing in two views that share the across axis (distance from the robot, left to right):
    from above (its right is down) and, below it, from the side; true scale, the head and where its eyes look included */

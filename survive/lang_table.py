@@ -44,14 +44,14 @@ _enc = None
 
 def _clip(texts, dev="cpu"):
     global _enc
-    from transformers import CLIPModel, CLIPTokenizer
+    from transformers import CLIPTextModelWithProjection, CLIPTokenizer
     if _enc is None:
         name = "openai/clip-vit-base-patch32"
-        _enc = (CLIPTokenizer.from_pretrained(name), CLIPModel.from_pretrained(name).to(dev).eval())
+        _enc = (CLIPTokenizer.from_pretrained(name), CLIPTextModelWithProjection.from_pretrained(name).to(dev).eval())
     tok, mdl = _enc
     with torch.no_grad():
         x = tok(list(texts), padding=True, return_tensors="pt").to(dev)
-        e = mdl.get_text_features(**x)
+        e = mdl(**x).text_embeds
     return torch.nn.functional.normalize(e.float(), dim=-1).cpu()
 
 

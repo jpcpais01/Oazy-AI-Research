@@ -309,6 +309,13 @@ class Sim:
                 time.sleep(0.05)
                 continue
             self._t = t_life
+            say = getattr(self, "say_req", None)
+            if say and hasattr(world, "instr"):       # LANG worlds: the page typed a sentence -> the arm hears it now
+                self.say_req = None
+                try:
+                    self._say(world, say)
+                except Exception as e:  # noqa
+                    print("say failed", e, flush=True)
             self._check_paths(world, t_life)
             a, rec, _ = act.observe_act(bf16=self.dev.type == "cuda")
             img = rec[0][0]
@@ -352,6 +359,21 @@ class Sim:
                 if len(self.frames) > 400:          # a ring of the last 40 s: every open page reads it, none removes
                     del self.frames[:len(self.frames) - 400]
 
+    def _say(self, w, text):
+        """Embed a typed sentence (frozen CLIP, the training map) into what env 0 hears; the world's 'what feeds'
+        follows the nearest known phrase (colour, shape), so food still comes only from what was asked."""
+        from . import lang_table
+        from . import world as _tw
+        if not hasattr(self, "_ltab"):
+            self._ltab = torch.load(getattr(_tw, "LANG_TABLE"), map_location="cpu")
+        t = self._ltab
+        v = lang_table.embed([text], t)[0]
+        j = int(torch.nn.functional.normalize(t["vec"], dim=-1).matmul(torch.nn.functional.normalize(v, dim=0)).argmax())
+        w.instr[0] = v.to(w.instr.device)
+        w.tcol[0], w.tshp[0], w.phrase[0] = int(t["col"][j]), int(t["shape"][j]), j
+        w.said = (text, j)
+        w._sense()
+
     def table_state(self, w):
         """Creature two (the tabletop arm), in the same shape the page reads, plus a 'table' block."""
         from .world import fk, BALL_R, B_IN, B_WALL, B_H, G_MAX
@@ -372,7 +394,24 @@ class Sim:
                        basket=r(w.basket[0].tolist()), b_in=B_IN, b_wall=B_WALL, b_h=B_H, touch=r(t),
                        claw=round(float(w.q[0, 4]) / G_MAX, 3), scored=int(w.score_t[0]) > 0,
                        cam=cam, pitch=round(math.degrees(getattr(_tw, "CAM_PITCH", 0.82)), 1), fov=getattr(_tw, "FOV_DEG", 70),
-                       base=list(getattr(_tw, "BASE", (0.5, 0.06))), sh_z=getattr(_tw, "SH_Z", 0.12)))
+                       base=list(getattr(_tw, "BASE", (0.5, 0.06))), sh_z=getattr(_tw, "SH_Z", 0.12),
+                       **self._lang_state(w, r)))
+
+    def _lang_state(self, w, r):
+        if not hasattr(w, "instr"):
+            return {}
+        from . import world as _tw
+        pal = getattr(_tw, "OBJ_COLS")
+        hexc = lambda c: "#%02x%02x%02x" % tuple(int(255 * x) for x in pal[c])
+        objs = []
+        for k, bp in enumerate((w.ball, w.ball2)):
+            c = int(w.ocol[0, k])
+            objs.append(dict(p=r(bp[0].tolist()), c=hexc(max(c, 0)), cube=int(w.oshp[0, k]) == 1,
+                             asked=bool(w._match(k)[0]), name=f"{_tw.lang_table_names[0][max(c, 0)]} {_tw.lang_table_names[1][int(w.oshp[0, k])]}"))
+        ph = int(w.phrase[0])
+        said = getattr(w, "said", None)
+        text = said[0] if said and said[1] == ph else w.lang_text[ph]
+        return dict(objs=objs, say=text, wrong=int(w.n_wrong[0]))
 
     def state(self, w):
         if hasattr(w, "basket"):
@@ -502,6 +541,9 @@ def main():
                 elif u.path == "/api/select":
                     sim.select(q["mind"], q.get("mode", "test"), int(q.get("seed", int(time.time()) % 100000)),
                                det=q.get("act", "habit") != "wobble")
+                    self.send(dict(ok=True))
+                elif u.path == "/api/say":
+                    sim.say_req = q.get("text", "")[:200]
                     self.send(dict(ok=True))
                 elif u.path == "/api/about":
                     self.send(about(q["mind"]))

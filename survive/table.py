@@ -29,7 +29,11 @@ import torch
 
 # ---- the contract with survive.train / render ---------------------------------------------------
 ACT = 5
-SENSES = 11
+# LANG worlds: the arm also HEARS an instruction ("put the red cube in the basket"), a frozen CLIP phrase vector
+# (survive/lang_table.py) appended to its senses; only the named object feeds it.
+LANG = os.environ.get("LANG_WORLD", "0") == "1"
+LANG_D = int(os.environ.get("LANG_D", "32"))
+SENSES = 11 + (LANG_D if LANG else 0)
 DEATH_CAUSES = ["cap", "hunger", "pain"]
 NF = 1
 DT = 0.1
@@ -61,11 +65,15 @@ B_IN, B_WALL, B_H = float(os.environ.get("B_IN", "0")) or max(0.07, float(os.env
 BALL_E = 1.0                 # a ball in the basket fills the tank (0.4 paid less than fetching it cost; at 0.7 a scripted arm only broke even)
 DRAIN = 1 / 600              # per step (60 s from full, resting)
 EFFORT = 0.001               # extra drain at full joint speed (all joints)
-N_BALLS = int(os.environ.get("N_BALLS", "1"))   # balls on the table at once (1 or 2)
+N_BALLS = 2 if LANG else int(os.environ.get("N_BALLS", "1"))   # balls on the table at once (1 or 2)
 _rf = os.environ.get("REFILL", "1,3" if N_BALLS > 1 else "")   # after a score, a new ball comes in REFILL "lo,hi" seconds (random); "" = the old fixed 1.1 s
 assert not (N_BALLS > 1 and os.environ.get("LOST_WAIT", "0") not in ("", "0")), "LOST_WAIT is single-ball only"
 REFILL = tuple(int(round(float(x) / 0.1)) for x in _rf.split(",")) if _rf else None
 BASKET_MOVE = os.environ.get("BASKET_MOVE", "0") == "1"   # after each score the basket also moves to a new random spot
+LANG_TABLE = os.environ.get("LANG_TABLE", "/workspace/oazy_runs/lang_table.pt")
+LANG_SPLIT = os.environ.get("LANG_SPLIT", "train")      # what test worlds say: train | words (unseen words) | combo (unseen objects)
+lang_table_names = (["red", "green", "blue", "yellow", "purple"], ["ball", "cube"])
+OBJ_COLS = [(1.0, 0.22, 0.12), (0.15, 0.72, 0.22), (0.18, 0.32, 1.0), (1.0, 0.88, 0.12), (0.62, 0.22, 0.85)]   # red green blue yellow purple
 LOST_WAIT = int(float(os.environ.get("LOST_WAIT", "0")) / 0.1)   # seconds before a lost ball (off the table / dead spot) is replaced (0 = at once)
 R_DEAD = float(os.environ.get("R_DEAD", "0"))   # a loose ball resting closer than this to the base (out of the claw's reach) is swept away and a new one appears (0 = off)
 CLAW_EFFORT = float(os.environ.get("CLAW_EFFORT", "0"))   # extra drain per step at a full claw squeeze/pull (|claw muscle| = 1); 0 = the claw is free
@@ -247,7 +255,7 @@ class Demo:
 
     def act(self, w):
         B, dev = w.B, w.dev
-        b = w.ball
+        b = w.target_pos() if LANG else w.ball
         above = torch.cat([b[:, :2], torch.full((B, 1), 0.14, device=dev)], -1)
         low = torch.cat([b[:, :2], torch.full((B, 1), BALL_R, device=dev)], -1)
         bk = torch.cat([w.basket, torch.full((B, 1), 0.16, device=dev)], -1)
@@ -285,6 +293,36 @@ class World:
         # N_BALLS 2: a second ball. Slot 1 (self.ball) is always the one the claw can grasp: the one nearest the claw
         # while nothing is held (the two swap slots then); slot 2 is a loose ball with the same physics, pushed by the arm.
         self.ball2, self.bv2 = z(B, 3), z(B, 3)
+        if LANG:
+            t = torch.load(LANG_TABLE, map_location="cpu")
+            assert t["D"] == LANG_D, f"lang table has D={t['D']}, LANG_D={LANG_D}"
+            self.lang_vec = t["vec"].to(dev)
+            self.lang_text = t["text"]
+            self.lang_held = [tuple(h) for h in t["held"]]
+            self.split = 0 if self.mode.name == "train" else ["train", "words", "combo"].index(LANG_SPLIT)
+            idx_lists = [[[[] for _ in range(2)] for _ in range(5)] for _ in range(3)]
+            for i, (c, sh, sp) in enumerate(zip(t["col"].tolist(), t["shape"].tolist(), t["split"].tolist())):
+                idx_lists[sp][c][sh].append(i)
+            mx = max(1, max(len(l) for a in idx_lists for b in a for l in b))
+            self.ph_idx = torch.zeros(3, 5, 2, mx, dtype=torch.long, device=dev)
+            self.ph_n = torch.zeros(3, 5, 2, dtype=torch.long, device=dev)
+            for sp in range(3):
+                for c in range(5):
+                    for sh in range(2):
+                        l = idx_lists[sp][c][sh]
+                        self.ph_n[sp, c, sh] = len(l)
+                        if l:
+                            self.ph_idx[sp, c, sh, :len(l)] = torch.tensor(l, device=dev)
+            self.held_mask = torch.zeros(5, 2, dtype=torch.bool, device=dev)
+            for c, sh in self.lang_held:
+                self.held_mask[c, sh] = True
+            self.ocol = torch.full((B, 2), -1, dtype=torch.long, device=dev)     # each object's colour / shape (slot 1, slot 2)
+            self.oshp = torch.zeros(B, 2, dtype=torch.long, device=dev)
+            self.tcol = torch.zeros(B, dtype=torch.long, device=dev)            # what it was asked for
+            self.tshp = torch.zeros(B, dtype=torch.long, device=dev)
+            self.phrase = torch.zeros(B, dtype=torch.long, device=dev)
+            self.instr = z(B, LANG_D)
+            self.n_wrong = z(B)                                                  # wrong objects dropped in the basket this life (a diagnostic)
         self.score2_t = z(B, dt=torch.long)
         self.held = z(B, dt=torch.bool)
         self.hold_off = torch.tensor(GRIP_OFF, device=dev).expand(B, 3).clone()   # the held ball in the claw's frame
@@ -359,9 +397,13 @@ class World:
         self.cause[idx] = 0
         self.score_t[idx] = 0
         self.lost_t[idx] = 0
+        if LANG:
+            self.n_wrong[idx] = 0
         if N_BALLS > 1:
             self.score2_t[idx] = 0
             self._new_ball(idx, slot=2)
+        if LANG:
+            self._pick_instr(idx)
         self.touch[idx] = 0
         jit = lambda *s: 1 + (self._rand(n, *s) * 2 - 1) * 0.08
         self.ball_col[idx] = torch.tensor([1.0, 0.25, 0.12], device=dev) * jit(3)
@@ -422,6 +464,8 @@ class World:
         if slot == 2:
             self.ball2[idx] = pos
             self.bv2[idx] = 0
+            if LANG:
+                self._new_attrs(idx, 1)
             return
         if start and cur and P_AROUND > 0:
             # the open claw already around the ball on the table (if that pose is reachable and clear)
@@ -445,6 +489,10 @@ class World:
         self.ball[idx] = pos
         self.bv[idx] = 0
         self.held[idx] = held
+        if LANG:
+            if start:
+                self.ocol[idx] = -1
+            self._new_attrs(idx, 0)
         q = self.q[idx]
         q[:, 4] = torch.where(held, torch.full_like(q[:, 4], 2 * BALL_R - 0.004), q[:, 4])
         self.q[idx] = q
@@ -493,9 +541,60 @@ class World:
         return ok
 
     # ------------------------------------------------------------------ step
+    # ------------------------------------------------------------------ LANG: objects and what it hears
+    def _new_attrs(self, idx, k):
+        """A colour and shape for object slot k (0/1) in envs idx: never a held-out combination in training,
+        never the same description as the other object; in 'combo' test worlds one object is always a held-out one."""
+        n, dev = len(idx), self.dev
+        oc, osh = self.ocol[idx, 1 - k], self.oshp[idx, 1 - k]
+        c = (self._rand(n) * 5).long().clamp(max=4)
+        sh = (self._rand(n) * 2).long().clamp(max=1)
+        for _ in range(12):
+            bad = (c == oc) & (sh == osh)
+            if self.split == 2:
+                other_held = (oc >= 0) & self.held_mask[oc.clamp(min=0), osh]
+                bad = bad | (other_held & self.held_mask[c, sh]) | (~other_held & ~self.held_mask[c, sh])
+            else:
+                bad = bad | self.held_mask[c, sh]
+            if not bad.any():
+                break
+            c = torch.where(bad, (self._rand(n) * 5).long().clamp(max=4), c)
+            sh = torch.where(bad, (self._rand(n) * 2).long().clamp(max=1), sh)
+        self.ocol[idx, k] = c
+        self.oshp[idx, k] = sh
+
+    def _match(self, k):
+        return (self.ocol[:, k] == self.tcol) & (self.oshp[:, k] == self.tshp)
+
+    def _pick_instr(self, idx):
+        """Ask for one of the two objects on the table (in 'combo' worlds: the held-out one) with a phrase from the split."""
+        n, dev = len(idx), self.dev
+        k = (self._rand(n) < 0.5).long()
+        if self.split == 2:
+            h0 = self.held_mask[self.ocol[idx, 0].clamp(min=0), self.oshp[idx, 0]]
+            h1 = self.held_mask[self.ocol[idx, 1].clamp(min=0), self.oshp[idx, 1]]
+            k = torch.where(h1 & ~h0, torch.ones_like(k), torch.where(h0 & ~h1, torch.zeros_like(k), k))
+        c = self.ocol[idx].gather(1, k[:, None]).squeeze(1).clamp(min=0)
+        sh = self.oshp[idx].gather(1, k[:, None]).squeeze(1)
+        nph = self.ph_n[self.split, c, sh]
+        if (nph == 0).any():        # no phrase of this split for that object (e.g. a held-out combo asked in a 'words' world)
+            nph = torch.where(nph == 0, self.ph_n[0, c, sh], nph)
+        j = (self._rand(n) * nph.float()).long().clamp(max=(nph - 1).clamp(min=0))
+        sp = torch.where(self.ph_n[self.split, c, sh] > 0, torch.full_like(c, self.split), torch.zeros_like(c))
+        ph = self.ph_idx[sp, c, sh, j]
+        self.tcol[idx], self.tshp[idx], self.phrase[idx] = c, sh, ph
+        self.instr[idx] = self.lang_vec[ph]
+
+    def target_pos(self):
+        """Where the asked-for object is (for the scripted examples and the viewer)."""
+        return torch.where(self._match(0)[:, None], self.ball, self.ball2)
+
     def _swap(self, sw):
         """Swap the two balls' slots where sw (nothing held there)."""
         s3 = sw[:, None]
+        if LANG:
+            self.ocol = torch.where(sw[:, None], self.ocol.flip(1), self.ocol)
+            self.oshp = torch.where(sw[:, None], self.oshp.flip(1), self.oshp)
         self.ball, self.ball2 = torch.where(s3, self.ball2, self.ball), torch.where(s3, self.ball, self.ball2)
         self.bv, self.bv2 = torch.where(s3, self.bv2, self.bv), torch.where(s3, self.bv, self.bv2)
         self.score_t, self.score2_t = torch.where(sw, self.score2_t, self.score_t), torch.where(sw, self.score_t, self.score2_t)
@@ -675,7 +774,13 @@ class World:
         bl = self.ball
         inb = ((bl[:, :2] - self.basket).abs() < B_IN).all(-1) & (bl[:, 2] < max(B_H, BALL_R + 0.015)) & ~self.held
         scored = inb & (self.score_t == 0) & alive
-        self.energy = torch.where(scored, (self.energy + BALL_E).clamp(max=1.0), self.energy)
+        if LANG:
+            was_t1, was_t2 = self._match(0), self._match(1)
+            fed = scored & was_t1                     # only what it was asked for feeds it; the other just goes away
+            self.n_wrong = self.n_wrong + (scored & ~was_t1).float()
+        else:
+            fed = scored
+        self.energy = torch.where(fed, (self.energy + BALL_E).clamp(max=1.0), self.energy)
         wait = torch.full_like(self.score_t, 12)
         if REFILL is not None:
             wait = REFILL[0] + 1 + (self._rand(B) * (REFILL[1] - REFILL[0] + 1)).long().clamp(max=REFILL[1] - REFILL[0])
@@ -688,8 +793,11 @@ class World:
             b2 = self.ball2
             inb2 = ((b2[:, :2] - self.basket).abs() < B_IN).all(-1) & (b2[:, 2] < max(B_H, BALL_R + 0.015))
             sc2 = inb2 & (self.score2_t == 0) & alive
-            self.energy = torch.where(sc2, (self.energy + BALL_E).clamp(max=1.0), self.energy)
-            scored = scored | sc2
+            fed2 = sc2 & was_t2 if LANG else sc2
+            if LANG:
+                self.n_wrong = self.n_wrong + (sc2 & ~was_t2).float()
+            self.energy = torch.where(fed2, (self.energy + BALL_E).clamp(max=1.0), self.energy)
+            fed = fed | fed2
             self.score2_t = torch.where(sc2, wait, self.score2_t)
             due2 = (self.score2_t == 1)
             self.score2_t = (self.score2_t - 1).clamp(min=0)
@@ -742,6 +850,12 @@ class World:
             i2 = due2.nonzero().squeeze(-1)
             if len(i2):
                 self._new_ball(i2, slot=2)
+        if LANG:
+            # the asked-for object was used up (scored, or lost): a new request, once its replacement is on the table
+            ask = ((due | lost) & was_t1) | (due2 & was_t2)
+            ia = ask.nonzero().squeeze(-1)
+            if len(ia):
+                self._pick_instr(ia)
 
         # ---- body
         self.energy = self.energy - (DRAIN + EFFORT * effort + CLAW_EFFORT * self.m[:, 4].abs()) * alive
@@ -752,14 +866,14 @@ class World:
         self.cause = torch.where(newly, torch.where(starve, 1, 2), self.cause)
         self.dead = self.dead | newly
         trunc = alive & ~newly & (self.t >= MAX_STEPS)
-        ate = torch.where(scored, torch.zeros_like(self.t), torch.full_like(self.t, -1))
+        ate = torch.where(fed, torch.zeros_like(self.t), torch.full_like(self.t, -1))
         self._sense()
         return self.dead.clone(), trunc, self.cause.clone(), ate
 
     def _sense(self):
         qn = ((self.q - self.lo) / (self.hi - self.lo) * 2 - 1).clamp(-1, 1)
         self.senses = torch.cat([self.energy.clamp(0, 1)[:, None], self.health.clamp(0, 1)[:, None],
-                                 self.touch, qn], -1)
+                                 self.touch, qn] + ([self.instr] if LANG else []), -1)
 
     # ------------------------------------------------------------------ the eyes
     def scene(self):
@@ -788,9 +902,26 @@ class World:
         for c in (P["pl"], P["pr"]):
             a_, b_ = c - P["hand"] * (LF / 2), c + P["hand"] * (LF / 2)
             chain(a_, b_, 5, PT * 1.2, plate_col)
-        beads.append(self.ball); rad.append(BALL_R); col.append(self.ball_col)
-        if N_BALLS > 1:
-            beads.append(self.ball2); rad.append(BALL_R); col.append(self.ball_col)
+        if LANG:
+            # coloured objects; a cube is drawn as a box (its sphere bead goes under the table)
+            pal = torch.tensor(OBJ_COLS, device=dev)
+            hs = BALL_R * 0.85
+            omn, omx, ocl = [], [], []
+            for k, (bp) in enumerate((self.ball, self.ball2)):
+                ck = pal[self.ocol[:, k].clamp(min=0)] * (self.ball_col / torch.tensor([1.0, 0.25, 0.12], device=dev)).clamp(0.85, 1.15)
+                cube = self.oshp[:, k] == 1
+                hide = torch.tensor([0.5, 0.5, -5.0], device=dev)
+                beads.append(torch.where(cube[:, None], hide, bp)); rad.append(BALL_R); col.append(ck)
+                ctr = torch.where(cube[:, None], bp, hide)
+                omn.append(ctr - hs); omx.append(ctr + hs); ocl.append(ck)
+            amin = torch.cat([amin, torch.stack(omn, 1)], 1)
+            amax = torch.cat([amax, torch.stack(omx, 1)], 1)
+            acol = torch.cat([acol, torch.stack(ocl, 1)], 1)
+            glow = torch.zeros(B, amin.shape[1], device=dev)
+        else:
+            beads.append(self.ball); rad.append(BALL_R); col.append(self.ball_col)
+            if N_BALLS > 1:
+                beads.append(self.ball2); rad.append(BALL_R); col.append(self.ball_col)
         xyz = torch.stack(beads, 1)
         sph_r = torch.tensor(rad, device=dev).expand(B, len(rad))
         return dict(pos=self.pos, head=self.head, pitch=self.pitch, amin=amin, amax=amax, acol=acol, glow=glow,
