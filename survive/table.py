@@ -61,6 +61,7 @@ B_IN, B_WALL, B_H = float(os.environ.get("B_IN", "0")) or max(0.07, float(os.env
 BALL_E = 1.0                 # a ball in the basket fills the tank (0.4 paid less than fetching it cost; at 0.7 a scripted arm only broke even)
 DRAIN = 1 / 600              # per step (60 s from full, resting)
 EFFORT = 0.001               # extra drain at full joint speed (all joints)
+CLAW_EFFORT = float(os.environ.get("CLAW_EFFORT", "0"))   # extra drain per step at a full claw squeeze/pull (|claw muscle| = 1); 0 = the claw is free
 GRAV, REST, ROLL = 9.81, 0.35, 2.5
 P_HELD_OVER = float(os.environ.get("P_HELD_OVER", "0.2"))   # life starts: ball in the claw above the basket
 P_HELD = float(os.environ.get("P_HELD", "0.1"))             # ... ball in the claw anywhere
@@ -623,7 +624,7 @@ class World:
             self._new_ball(idx)
 
         # ---- body
-        self.energy = self.energy - (DRAIN + EFFORT * effort) * alive
+        self.energy = self.energy - (DRAIN + EFFORT * effort + CLAW_EFFORT * self.m[:, 4].abs()) * alive
         self.health = (self.health - 0.03 * pain.float() + 0.003).clamp(max=1.0)
         self.t += 1
         starve, hurt = self.energy <= 0, self.health <= 0
