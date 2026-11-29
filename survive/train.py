@@ -402,13 +402,15 @@ class Learner:
         r_ext = wellbeing(sen[1:])                                         # reward on arrival
         r = r_ext + getattr(a, "intent_w", 0.3) * torch.stack(rgoal) if K else r_ext
         cur = torch.zeros((), device=r.device)
+        r_cur = None
         if cw > 0:
             # curiosity: paid for going where its guessers disagree (scaled by this batch's mean, so only
             # "more unknown than usual" matters; nothing about balls or baskets)
             # standardised: only "more unknown than usual" pays (a mean-scaled bonus was a flat +cw a step)
             d_ = torch.stack(dis)
             cur = d_.detach().mean()
-            r = r + cw * (d_ - cur) / d_.detach().std().clamp(min=1e-8)
+            r_cur = ((d_ - cur) / d_.detach().std().clamp(min=1e-8)).detach()
+            r = r + cw * r_cur
         c = cont[1:]
         scale = 1.0 / (1 - a.gamma)
         vb = v_slow * scale
@@ -459,7 +461,14 @@ class Learner:
             with self._autocast():
                 vw_slow = m.will_slow(ftd).float().squeeze(-1)
                 vw = m.will_critic(ftd[:-1]).float().squeeze(-1)
-            ret_w = lambda_returns(r_ext.detach(), c.detach(), vw_slow * scale, a.gamma, a.lam)
+            # PLAY (--will-play P): the will is also paid for picking intentions that lead where the mind
+            # can't yet predict (its guessers disagree), so it keeps choosing new things to make happen,
+            # and the muscles practise reaching whatever it picked. Hunger still pays it as before.
+            r_will = r_ext.detach()
+            wp = float(getattr(a, "will_play", 0.0))
+            if wp > 0 and r_cur is not None:
+                r_will = r_will + wp * r_cur
+            ret_w = lambda_returns(r_will, c.detach(), vw_slow * scale, a.gamma, a.lam)
             l_wcrit = (w * ((vw - ret_w / scale) ** 2 + (vw - vw_slow[:-1]) ** 2)).mean()
             adv = torch.stack([(ret_w[d] - vw[d].detach() * scale) for d in dec_at])
             wd = torch.stack([w[d] for d in dec_at])
@@ -748,6 +757,7 @@ def main():
     ap.add_argument("--g-cls", type=int, default=16)
     ap.add_argument("--lr-goal", type=float, default=3e-5, help="how fast intentions change meaning (willn_s1: 3e-4, they drifted)")
     ap.add_argument("--will-norm", type=int, default=1, help="standardise the will's advantage (0 = divide by the return range, as in will_s1)")
+    ap.add_argument("--will-play", type=float, default=0.0, help="PLAY: the will is also paid this x standardised curiosity for its intentions (needs --curious; 0 = off)")
     ap.add_argument("--will-ent", type=float, default=1e-3, help="how much the will is paid to keep its choices varied")
     ap.add_argument("--start-stride", type=int, default=1, help="dream from every k-th remembered moment (2 halves the dream cost)")
     ap.add_argument("--curious", type=int, default=0, help="curiosity: number of next-moment guessers (Plan2Explore; 0 = off, 5 = usual)")
