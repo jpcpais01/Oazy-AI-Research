@@ -20,7 +20,7 @@ import sys
 import torch
 import torch.nn.functional as F
 
-from .model import FEAT, H_DIM, set_drive, Z_DIM, Mind, eff_rank, gdist, gsample, kl_cat, maxcos, vicreg, wellbeing
+from .model import CUR_SEN, FEAT, H_DIM, goal_of, set_drive, Z_DIM, Mind, eff_rank, gdist, gsample, kl_cat, maxcos, vicreg, wellbeing
 from .render import render, set_eyes
 from . import world as _world
 from .world import ACT, DEATH_CAUSES, NF, SENSES, World
@@ -237,6 +237,42 @@ class Learner:
         self.dis_fn = comp(self._dis)
         self.goal_fn = comp(self._goal)
 
+    def _opts(self):
+        o = dict(wm=self.opt_wm, actor=self.opt_actor, critic=self.opt_critic, me=self.opt_me, ent=self.opt_ent)
+        for k in ("opt_dis", "opt_jump", "opt_goal", "opt_will"):
+            if hasattr(self, k):
+                o[k[4:]] = getattr(self, k)
+        return o
+
+    def state(self):
+        """What a continuation needs besides the mind: optimiser moments, the entropy thermostat and the
+        return range. Without these every --init restarted Adam, set the thermostat back to --ent and
+        re-measured the return scale: the dip after every world switch."""
+        return dict(opt={k: o.state_dict() for k, o in self._opts().items()}, log_ent=self.log_ent.detach().clone(),
+                    ret_lo=self.ret_lo.clone(), ret_hi=self.ret_hi.clone(), n_upd=self.n_upd)
+
+    def load_state(self, d):
+        done = []
+        for k, o in self._opts().items():
+            sd = d["opt"].get(k)
+            if sd is None:
+                continue
+            ps = [p for g in o.param_groups for p in g["params"]]
+            st = sd["state"]
+            ok = len(ps) == sum(len(g["params"]) for g in sd["param_groups"]) and all(
+                i not in st or st[i]["exp_avg"].shape == p.shape for i, p in enumerate(ps))
+            if ok:                     # a changed shape (new inputs) = that part starts fresh
+                o.load_state_dict(sd)
+                done.append(k)
+        if d["log_ent"].shape == self.log_ent.shape:
+            with torch.no_grad():
+                self.log_ent.copy_(d["log_ent"].to(self.log_ent.device))
+            done.append("thermostat")
+        self.ret_lo, self.ret_hi = d["ret_lo"].to(self.ret_lo.device), d["ret_hi"].to(self.ret_hi.device)
+        self.first_call = False
+        self.n_upd = int(d.get("n_upd", 0))
+        return done
+
     def _autocast(self):
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp)
 
@@ -255,12 +291,13 @@ class Learner:
         h = h0
         z = torch.zeros(bs, Z_DIM, device=h0.device)
         firstf = first.float()[..., None]
+        gs = goal_of(sen)                                           # GOAL_IN: the sentence heard at each moment
         hs, zs, posts = [], [], []
         for t in range(T):
             if t > 0:      # (at t = 0 the stored memory is exactly what the creature had)
                 keep = 1 - firstf[:, t]
                 with self._autocast():
-                    h = m.step_h(h * keep, z * keep, act[:, t] * keep)
+                    h = m.step_h(h * keep, z * keep, act[:, t] * keep, None if gs is None else gs[:, t])
             with self._autocast():
                 q = m.dist(post_rest(F.linear(h.to(xin.dtype), W[:, :H_DIM]) + xin[:, t]))
             z = m.sample(q)
@@ -327,7 +364,7 @@ class Learner:
         ok = (~first[:, 1:]).flatten().float()             # same life
         x = torch.cat([feat, a_.to(feat.dtype)], -1)
         with self._autocast():
-            l = sum((lambda e: e[:, :512].mean(-1) + e[:, 512:].mean(-1))((g(x).float() - tgt) ** 2) for g in m.disag)
+            l = sum((lambda e: e[:, :512].mean(-1) + e[:, 512:512 + CUR_SEN].mean(-1))((g(x).float() - tgt) ** 2) for g in m.disag)
         return (l * ok).sum() / ok.sum().clamp(min=1)
 
     # ------------------------------------------------ mind's eye (detached, page only)
@@ -362,11 +399,18 @@ class Learner:
         return l_rec + l_kl, unexpl
 
     # ------------------------------------------------ imagination: actor and critic
-    def _ac(self, hs, zs, cont0, ret_lo, ret_hi, init, ent_w, jw):
+    def _ac(self, hs, zs, cont0, ret_lo, ret_hi, init, ent_w, jw, g=None):
         m, a = self.m, self.a
         st = max(1, int(getattr(a, "start_stride", 1)))
         h, z = hs.flatten(0, 1)[::st], zs.flatten(0, 1)[::st]
         K = m.intent
+        if g is not None:
+            g = g.flatten(0, 1)[::st]          # the sentence stays the same through the 1.5 s dream
+        code = None
+
+        def ext(f):                            # actor/critic input: moment (+ intention) (+ sentence)
+            parts = [f] + ([code.to(f.dtype)] if K else []) + ([g.to(f.dtype)] if g is not None else [])
+            return torch.cat(parts, -1) if len(parts) > 1 else f
         fts, ents, xs = [torch.cat([h, z], -1)], [], []
         cw = float(getattr(a, "cur_w", 0.0)) if hasattr(m, "disag") else 0.0
         dis = []
@@ -383,22 +427,22 @@ class Learner:
                 code = hard
                 with torch.no_grad(), self._autocast():
                     goal = m.goal_dec(code).float()
-            x = torch.cat([fts[-1], code.to(fts[-1].dtype)], -1) if K else fts[-1]
+            x = ext(fts[-1])
             xs.append(x)
             with self._autocast():
                 act, ent = m.act(x, per=True)                             # N, ACT
                 if cw > 0:
                     dis.append(m.disagree(fts[-1], act))
-                h = m.step_h(h, z, act)
+                h = m.step_h(h, z, act, g)
                 z = m.sample(m.imagine_z(h))
             fts.append(torch.cat([h, z], -1))
             ents.append(ent)
             if K:
                 rgoal.append(maxcos(h.float(), goal))
-        if K:
-            xs.append(torch.cat([fts[-1], code.to(fts[-1].dtype)], -1))
+        if K or g is not None:
+            xs.append(ext(fts[-1]))
         ft = torch.stack(fts)                                              # H+1, N, FEAT
-        x = torch.stack(xs) if K else ft
+        x = torch.stack(xs) if (K or g is not None) else ft
         with self._autocast():
             sen = m.sense_head(ft).float()
             cont = torch.sigmoid(m.cont_head(ft).float().squeeze(-1))
@@ -433,9 +477,7 @@ class Learner:
                 g_disc = g_disc * a.gamma ** k
             with self._autocast():
                 zj = m.sample(m.imagine_z(hj.to(z.dtype)))
-                xj = torch.cat([hj.to(zj.dtype), zj], -1)
-                if K:
-                    xj = torch.cat([xj, code.to(xj.dtype)], -1)
+                xj = ext(torch.cat([hj.to(zj.dtype), zj], -1))
                 vj = m.slow_critic(xj).float().squeeze(-1) * scale
             G = acc + g_disc * alive * vj
             vb = torch.cat([vb[:-1], ((1 - jw) * vb[-1] + jw * G)[None]], 0)
@@ -554,6 +596,16 @@ class Learner:
             self.opt_goal.zero_grad(set_to_none=True)
             l_goal.backward()
             self.opt_goal.step()
+        self.run_upd = getattr(self, "run_upd", 0) + 1
+        if self.run_upd <= int(getattr(a, "ac_warm", 0)):
+            # AC WARM: after a world switch only the world model learns at first, so the muscles don't
+            # follow a model that is still shocked by the new world (t31b: senses loss 9.2 vs .08)
+            for p_ in self.wm_params + self.jump_params + self.dis_params:
+                p_.requires_grad_(True)
+            met_ac = torch.zeros(7 + ACT + 2, device=hs.device)
+            ent_w = self.log_ent.exp().detach() if self.ent_target is not None else torch.tensor(a.ent, device=hs.device)
+            return torch.cat([met_wm, l_me.detach()[None], met_ac[:7], g_un[None], ent_w.float().mean().reshape(1),
+                              gn.detach().float()[None], met_ac[7:], jr2.detach()[None], l_dis.detach()[None]]), emb, kl
         init = torch.tensor(self.first_call, device=hs.device)
         ent_w = self.log_ent.exp().detach() if self.ent_target is not None else torch.tensor(a.ent, device=hs.device)
         # the jump forecast is trusted gradually: off while the jump heads learn (--jump-warm updates),
@@ -563,7 +615,7 @@ class Learner:
         jw = torch.tensor(float(getattr(a, "jump_w", 0.0)) * ramp, device=hs.device)
         self.n_upd += 1
         l_actor, l_critic, self.ret_lo, self.ret_hi, met_ac = self.ac_fn(hs, zs, batch["cont"], self.ret_lo, self.ret_hi,
-                                                                         init, ent_w, jw)
+                                                                         init, ent_w, jw, goal_of(batch["sen"]))
         if self.ent_target is not None:
             # a thermostat on randomness: the entropy weight rises when the muscles get too sure
             # (bang-bang habits, circling) and falls when they are too random (thrashing)
@@ -602,8 +654,9 @@ def _policy_step(m, h, z, prev_a, first, img, sen, code, ctr, det: bool, amp: bo
     """One moment of a creature: update memory, look, settle the moment, (every K steps pick an
     intention), choose muscles. ctr = steps since the intention was picked."""
     keep = 1 - first.float()[:, None]
+    g = goal_of(sen)
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-        h = m.step_h(h * keep, z * keep, prev_a * keep)
+        h = m.step_h(h * keep, z * keep, prev_a * keep, g)
         emb = m.eye(img)
         q = m.observe(h, emb, sen)
     z = m.sample(q)
@@ -615,6 +668,8 @@ def _policy_step(m, h, z, prev_a, first, img, sen, code, ctr, det: bool, amp: bo
         code = torch.where(renew[:, None], new, code)
         ctr = torch.where(renew, torch.ones_like(ctr), ctr + 1)
         ft = torch.cat([ft, code.to(ft.dtype)], -1)
+    if g is not None:
+        ft = torch.cat([ft, g.to(ft.dtype)], -1)
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
         a, _ = m.act(ft, deterministic=det)
     return a.float(), h.float(), z.float(), emb, code, ctr
@@ -742,6 +797,8 @@ def main():
     ap.add_argument("--recon-stride", type=int, default=2)
     ap.add_argument("--smell", type=int, default=0, help="1 = two nostrils smell food")
     ap.add_argument("--init", default="", help="start from this saved mind (to continue a run longer)")
+    ap.add_argument("--ac-warm", type=int, default=0, help="updates at the start where only the world model learns (actor/critic frozen; for world switches)")
+    ap.add_argument("--init-learner", type=int, default=1, help="with --init: also restore optimisers, entropy thermostat and return range when the save has them")
     ap.add_argument("--long-fresh", type=int, default=0, help="1 = long-memory clips start from an empty memory, not the hours-old stored one")
     ap.add_argument("--arm-seen", type=int, default=1, help="0 = its own arm is invisible to its eyes (still felt)")
     ap.add_argument("--world-v", type=int, default=1, help="4 = v3 + stamina: ~15 s sprint tank, walking refills, full speed until 30%%, tired predator gives up and rests; 2 = audit fixes: crates spawn free, z-aware crate overlap, failed carry drops, "
@@ -817,6 +874,11 @@ def main():
         lm.fresh = bool(a.long_fresh)
         print(f"long memory: {lm.C} clips of {a.seq} steps from the whole life", flush=True)
     learner = Learner(mind, a)
+    if a.init and a.init_learner:
+        ck = torch.load(a.init, map_location=dev)
+        if "learner" in ck:
+            print("learner state restored:", learner.load_state(ck["learner"]), flush=True)
+        del ck
     actor = Actor(mind, world, a.res, dev, compile=a.compile)
     log = open(out / "log.jsonl", "a")
     t0 = time.time()
@@ -918,10 +980,11 @@ def main():
             last_test = now
         if now - last_save >= a.save_every * 60 or done_time:
             tag = f"mind_{int(round(el))}min.pt"
-            torch.save(dict(mind=mind.state_dict(), args=vars(a), minutes=el, updates=updates,
-                            frames=updates * a.batch * a.seq), out / tag)
-            torch.save(dict(mind=mind.state_dict(), args=vars(a), minutes=el, updates=updates,
-                            frames=updates * a.batch * a.seq), out / "mind_last.pt")
+            ckpt = dict(mind=mind.state_dict(), args=vars(a), minutes=el, updates=updates,
+                        frames=updates * a.batch * a.seq, learner=learner.state())
+            torch.save(ckpt, out / tag)
+            torch.save(ckpt, out / "mind_last.pt")
+            del ckpt
             print(f"saved {tag}", flush=True)
             last_save = now
         if done_time:

@@ -175,9 +175,10 @@ class Sim:
     def _dream_step(self, m):
         """The dream step (act, remember, imagine the next moment, its feelings), compiled once per mind."""
         if getattr(self, "_step_for", None) is not m:
-            def f(h, z):
-                a, _ = m.act(torch.cat([h, z], -1), deterministic=True)
-                h2 = m.step_h(h, z, a)
+            def f(h, z, g):
+                x = torch.cat([h, z], -1)
+                a, _ = m.act(torch.cat([x, g.to(x.dtype)], -1) if getattr(m, "goal_d", 0) else x, deterministic=True)
+                h2 = m.step_h(h, z, a, g)
                 z2 = m.sample(m.imagine_z(h2))
                 ft = torch.cat([h2, z2], -1)
                 return a, h2, z2, torch.sigmoid(m.cont_head(ft)).reshape(-1), wellbeing(m.sense_head(ft)).reshape(-1)
@@ -198,12 +199,14 @@ class Sim:
         dd_ = next(m.parameters()).device
         h, z = act.h.to(dd_).expand(n, -1).clone(), act.z.to(dd_).expand(n, -1).clone()
         code, ctr = act.code.to(dd_).expand(n, -1).clone(), int(act.ctr[0])
+        gd = getattr(m, "goal_d", 0)
+        g = act.w.senses[:1, -gd:].to(dd_).expand(n, -1).clone() if gd else torch.zeros(n, 1, device=dd_)   # the sentence it heard, kept through the dream
         pics, conts, wbs, mot = [], [], [], []
         pr = getattr(self, "motion", None)
         step = None if m.intent else self._dream_step(m)
         for k in range(1, steps + 1):
             if step is not None:                    # one compiled, graph-captured dream step (far fewer kernel launches)
-                a, h2, z2, ct, wbt = step(h, z)
+                a, h2, z2, ct, wbt = step(h, z, g)
                 if pr is not None:
                     mot.append((h, z, a.clone()))
                 h, z = h2.clone(), z2.clone()
@@ -217,10 +220,12 @@ class Sim:
                     code, ctr = gsample(gdist(m.will(x), m.g_cls), True).float(), 0
                 ctr += 1
                 x = torch.cat([x, code], -1)
+            if gd:
+                x = torch.cat([x, g.to(x.dtype)], -1)
             a, _ = m.act(x, deterministic=True)
             if pr is not None:                      # how this dreamed step would move the body (decoded after the loop)
                 mot.append((h, z, a))
-            h = m.step_h(h, z, a)
+            h = m.step_h(h, z, a, g if gd else None)
             z = m.sample(m.imagine_z(h))
             ft = torch.cat([h, z], -1)
             conts.append(torch.sigmoid(m.cont_head(ft)).reshape(n))

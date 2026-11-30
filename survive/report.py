@@ -50,6 +50,10 @@ def record(mind, res, dev, mode, n, seed=4242, bf16=True):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
             ft = torch.cat([act.h, act.z], -1)
             x = torch.cat([ft, act.code.to(ft.dtype)], -1) if mind.intent else ft
+            gd = getattr(mind, "goal_d", 0)
+            g = act.w.senses[:, -gd:] if gd else None
+            if gd:
+                x = torch.cat([x, g.to(x.dtype)], -1)
             tr["value"].append(mind.critic(x).float().squeeze(-1))
             tr["matter"].append(mind.matter(emb).float()[:, 0] if getattr(mind, "matter", None) is not None
                                 else torch.zeros(n, device=dev))
@@ -59,8 +63,10 @@ def record(mind, res, dev, mode, n, seed=4242, bf16=True):
                 for _k in range(15):
                     xx = torch.cat([h, z], -1)
                     xx = torch.cat([xx, act.code.to(xx.dtype)], -1) if mind.intent else xx
+                    if gd:
+                        xx = torch.cat([xx, g.to(xx.dtype)], -1)
                     aa, _ = mind.act(xx, deterministic=True)
-                    h = mind.step_h(h, z, aa)
+                    h = mind.step_h(h, z, aa, g)
                     z = mind.sample(mind.imagine_z(h))
                 se = mind.sense_head(torch.cat([h, z], -1)).float()
                 tr["dream_de"].append(se[:, 0] - e_now)

@@ -42,6 +42,20 @@ FEAT = H_DIM + Z_DIM
 EMB = 4096
 G_SLOTS, G_CLS = 8, 8      # the first intention code (will_s1, willn_s1); new runs choose with --g-slots/--g-cls
 G_DIM = G_SLOTS * G_CLS
+# GOAL_IN=1 (language worlds): the heard sentence (the last LANG_D senses) also goes STRAIGHT into the
+# muscles, the critic and the memory update, as every goal-conditioned agent does. Before, it only
+# entered the posterior, and the actor had to dig it back out of (h, z) at every imagined step.
+GOAL_D = int(os.environ.get("LANG_D", "32")) if (os.environ.get("LANG_WORLD", "0") == "1" and os.environ.get("GOAL_IN", "0") == "1") else 0
+
+
+# curiosity about the body: in language worlds only the 11 body feelings count (the 32 sentence numbers
+# change only when food is eaten, and they diluted touch ~4x); CUR_BODY=0 = all senses as before
+CUR_SEN = 11 if (os.environ.get("LANG_WORLD", "0") == "1" and os.environ.get("CUR_BODY", "1") == "1") else SENSES
+
+
+def goal_of(sen):
+    """The heard sentence from a senses tensor (..., SENSES), or None when GOAL_IN is off."""
+    return sen[..., SENSES - GOAL_D:] if GOAL_D else None
 
 
 def mlp(i, o, hid=512, n=2):
@@ -125,10 +139,11 @@ class Mind(nn.Module):
         self.res = res
         self.intent = int(intent or 0)
         self.g_cls, self.g_dim = int(g_cls), int(g_slots) * int(g_cls)
-        gin = self.g_dim if self.intent else 0
+        gin = (self.g_dim if self.intent else 0) + GOAL_D
+        self.goal_d = GOAL_D
         self.eye = Eye(res)
         self.eye_in = nn.Sequential(nn.Linear(EMB, 512), nn.LayerNorm(512), nn.SiLU())
-        self.img_in = nn.Sequential(nn.Linear(Z_DIM + ACT, 512), nn.LayerNorm(512), nn.SiLU())
+        self.img_in = nn.Sequential(nn.Linear(Z_DIM + ACT + GOAL_D, 512), nn.LayerNorm(512), nn.SiLU())
         self.gru = nn.GRUCell(512, H_DIM)
         self.prior = mlp(H_DIM, Z_DIM, n=1)
         # SENSE_IN=1: the body feelings get their own small embedding before the posterior, so 11 numbers
@@ -189,13 +204,14 @@ class Mind(nn.Module):
         v = torch.stack([g(x).float() for g in self.disag]).var(0)
         # eyes and body count equally: 512 eye numbers would drown 11 feelings (a touch on the ball was
         # the LEAST surprising thing for curiosity v2, which guessed the picture only)
-        return v[..., :512].mean(-1) + v[..., 512:].mean(-1)
+        return v[..., :512].mean(-1) + v[..., 512:512 + CUR_SEN].mean(-1)
 
     def initial(self, n, dev):
         return torch.zeros(n, H_DIM, device=dev), torch.zeros(n, Z_DIM, device=dev)
 
-    def step_h(self, h, z, a):
-        return self.gru(self.img_in(torch.cat([z, a], -1)).float(), h.float())
+    def step_h(self, h, z, a, g=None):
+        x = torch.cat([z, a] if g is None or not self.goal_d else [z, a, g.to(z.dtype)], -1)
+        return self.gru(self.img_in(x).float(), h.float())
 
     def observe(self, h, emb, senses):
         sen = self.sense_in(senses) if self.sense_in is not None else senses
