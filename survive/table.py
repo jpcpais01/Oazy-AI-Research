@@ -71,6 +71,7 @@ assert not (N_BALLS > 1 and os.environ.get("LOST_WAIT", "0") not in ("", "0")), 
 REFILL = tuple(int(round(float(x) / 0.1)) for x in _rf.split(",")) if _rf else None
 BASKET_MOVE = os.environ.get("BASKET_MOVE", "0") == "1"   # after each score the basket also moves to a new random spot
 LANG_TABLE = os.environ.get("LANG_TABLE", "/workspace/oazy_runs/lang_table.pt")
+LANG_ANY_P = float(os.environ.get("LANG_ANY_P", "0"))   # training curriculum: share of requests where ANY object feeds (learn the new looks first)
 LANG_LIE = os.environ.get("LANG_LIE", "0") == "1"        # test only: it hears the name of the OTHER object (food still from the asked one) -> does it listen?
 LANG_SPLIT = os.environ.get("LANG_SPLIT", "train")      # what test worlds say: train | words (unseen words) | combo (unseen objects)
 lang_table_names = (["red", "green", "blue", "yellow", "purple"], ["ball", "cube"])
@@ -323,6 +324,7 @@ class World:
             self.tshp = torch.zeros(B, dtype=torch.long, device=dev)
             self.phrase = torch.zeros(B, dtype=torch.long, device=dev)
             self.instr = z(B, LANG_D)
+            self.any_ok = torch.zeros(B, dtype=torch.bool, device=dev)          # this request: any object feeds (curriculum, train only)
             self.n_wrong = z(B)                                                  # wrong objects dropped in the basket this life (a diagnostic)
         self.score2_t = z(B, dt=torch.long)
         self.held = z(B, dt=torch.bool)
@@ -584,6 +586,7 @@ class World:
         sp = torch.where(self.ph_n[self.split, c, sh] > 0, torch.full_like(c, self.split), torch.zeros_like(c))
         ph = self.ph_idx[sp, c, sh, j]
         self.tcol[idx], self.tshp[idx], self.phrase[idx] = c, sh, ph
+        self.any_ok[idx] = (self._rand(n) < LANG_ANY_P) if self.mode.name == "train" else False
         self.instr[idx] = self.lang_vec[ph]
         if LANG_LIE and self.mode.name != "train":
             c2 = self.ocol[idx].gather(1, (1 - k)[:, None]).squeeze(1).clamp(min=0)
@@ -783,8 +786,9 @@ class World:
         scored = inb & (self.score_t == 0) & alive
         if LANG:
             was_t1, was_t2 = self._match(0), self._match(1)
-            fed = scored & was_t1                     # only what it was asked for feeds it; the other just goes away
-            self.n_wrong = self.n_wrong + (scored & ~was_t1).float()
+            ok1, ok2 = was_t1 | self.any_ok, was_t2 | self.any_ok
+            fed = scored & ok1                        # only what it was asked for feeds it; the other just goes away
+            self.n_wrong = self.n_wrong + (scored & ~ok1).float()
         else:
             fed = scored
         self.energy = torch.where(fed, (self.energy + BALL_E).clamp(max=1.0), self.energy)
@@ -800,9 +804,9 @@ class World:
             b2 = self.ball2
             inb2 = ((b2[:, :2] - self.basket).abs() < B_IN).all(-1) & (b2[:, 2] < max(B_H, BALL_R + 0.015))
             sc2 = inb2 & (self.score2_t == 0) & alive
-            fed2 = sc2 & was_t2 if LANG else sc2
+            fed2 = sc2 & ok2 if LANG else sc2
             if LANG:
-                self.n_wrong = self.n_wrong + (sc2 & ~was_t2).float()
+                self.n_wrong = self.n_wrong + (sc2 & ~ok2).float()
             self.energy = torch.where(fed2, (self.energy + BALL_E).clamp(max=1.0), self.energy)
             fed = fed | fed2
             self.score2_t = torch.where(sc2, wait, self.score2_t)
@@ -859,7 +863,7 @@ class World:
                 self._new_ball(i2, slot=2)
         if LANG:
             # the asked-for object was used up (scored, or lost): a new request, once its replacement is on the table
-            ask = ((due | lost) & was_t1) | (due2 & was_t2)
+            ask = ((due | lost) & ok1) | (due2 & ok2)
             ia = ask.nonzero().squeeze(-1)
             if len(ia):
                 self._pick_instr(ia)
