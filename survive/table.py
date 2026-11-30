@@ -72,6 +72,10 @@ REFILL = tuple(int(round(float(x) / 0.1)) for x in _rf.split(",")) if _rf else N
 BASKET_MOVE = os.environ.get("BASKET_MOVE", "0") == "1"   # after each score the basket also moves to a new random spot
 LANG_TABLE = os.environ.get("LANG_TABLE", "/workspace/oazy_runs/lang_table.pt")
 LANG_ANY_P = float(os.environ.get("LANG_ANY_P", "0"))   # training curriculum: share of requests where ANY object feeds (learn the new looks first)
+# an easier language world (training only): objects drawn only from these colours / shapes, e.g. LANG_COLS=0,1 (red, green)
+# LANG_SHAPES=0 (balls): the two objects differ by colour alone -> tests whether listening can be learned at all
+LANG_COLS = [int(x) for x in os.environ.get("LANG_COLS", "0,1,2,3,4").split(",")]
+LANG_SHAPES = [int(x) for x in os.environ.get("LANG_SHAPES", "0,1").split(",")]
 LANG_LIE = os.environ.get("LANG_LIE", "0") == "1"        # test only: it hears the name of the OTHER object (food still from the asked one) -> does it listen?
 LANG_SPLIT = os.environ.get("LANG_SPLIT", "train")      # what test worlds say: train | words (unseen words) | combo (unseen objects)
 lang_table_names = (["red", "green", "blue", "yellow", "purple"], ["ball", "cube"])
@@ -550,9 +554,11 @@ class World:
         never the same description as the other object; in 'combo' test worlds one object is always a held-out one."""
         n, dev = len(idx), self.dev
         oc, osh = self.ocol[idx, 1 - k], self.oshp[idx, 1 - k]
-        c = (self._rand(n) * 5).long().clamp(max=4)
-        sh = (self._rand(n) * 2).long().clamp(max=1)
-        for _ in range(12):
+        cols = torch.tensor(LANG_COLS, device=dev)
+        shs = torch.tensor(LANG_SHAPES, device=dev)
+        pick = lambda opts: opts[(self._rand(n) * len(opts)).long().clamp(max=len(opts) - 1)]
+        c, sh = pick(cols), pick(shs)
+        for _ in range(24):
             bad = (c == oc) & (sh == osh)
             if self.split == 2:
                 other_held = (oc >= 0) & self.held_mask[oc.clamp(min=0), osh]
@@ -561,8 +567,8 @@ class World:
                 bad = bad | self.held_mask[c, sh]
             if not bad.any():
                 break
-            c = torch.where(bad, (self._rand(n) * 5).long().clamp(max=4), c)
-            sh = torch.where(bad, (self._rand(n) * 2).long().clamp(max=1), sh)
+            c = torch.where(bad, pick(cols), c)
+            sh = torch.where(bad, pick(shs), sh)
         self.ocol[idx, k] = c
         self.oshp[idx, k] = sh
 
