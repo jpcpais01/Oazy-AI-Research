@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Creature Two</title>
+<style>
+  :root {
+    --bg: #0e1013; --panel: #161a1f; --ink: #e9ecef; --dim: #9aa4ae; --line: #2a3038;
+    --accent: #f0a63a; --good: #5cc98a; --bad: #e46a5e; --blue: #6aa8ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 16px 80px; }
+  h1 { font-size: 40px; line-height: 1.1; margin: 8px 0 6px; letter-spacing: -0.02em; }
+  h2 { font-size: 22px; margin: 48px 0 10px; letter-spacing: -0.01em; }
+  .kicker { color: var(--accent); font-weight: 600; letter-spacing: .08em; text-transform: uppercase; font-size: 12px; }
+  .lede { color: var(--dim); font-size: 18px; margin: 0 0 22px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin: 14px 0; }
+  .media { width: 100%; border-radius: 10px; image-rendering: pixelated; display: block; background: #000; }
+  .cap { color: var(--dim); font-size: 13px; margin-top: 8px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 18px 0; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .stat b { display: block; font-size: 28px; letter-spacing: -0.02em; }
+  .stat span { color: var(--dim); font-size: 13px; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  ol.time { list-style: none; padding: 0; margin: 0; border-left: 2px solid var(--line); }
+  ol.time li { position: relative; padding: 0 0 16px 18px; }
+  ol.time li::before { content: ""; position: absolute; left: -7px; top: 6px; width: 12px; height: 12px; border-radius: 50%; background: var(--line); }
+  ol.time li.win::before { background: var(--good); }
+  ol.time li.fail::before { background: var(--bad); }
+  ol.time li.key::before { background: var(--accent); }
+  ol.time .when { color: var(--dim); font-size: 13px; }
+  svg text { fill: var(--dim); font-size: 11px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--dim); margin-top: 8px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .note { border-left: 3px solid var(--accent); padding: 4px 0 4px 12px; color: var(--ink); }
+  a { color: var(--blue); }
+  .btn { display: inline-block; background: var(--accent); color: #1a1205; font-weight: 700; padding: 10px 16px; border-radius: 10px; text-decoration: none; }
+  .hide { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="kicker">Oazy · creature two</div>
+  <h1>It taught itself to feed itself.</h1>
+  <p class="lede">A robot arm with two 64-pixel eyes, a sense of touch and a stomach. Nobody told it what a ball or a basket is.
+    Its only drive: an empty stomach is bad. A ball in the basket fills it. Everything else it figured out by dreaming.</p>
+
+  <div class="card">
+    <img class="media" src="/media/t30_ball_arm.gif" alt="the best arm at work: left eye and top view">
+    <div class="cap">The best arm (t30), acting on habit in a table it has never seen. Left: what its left eye sees. Right: the table from above.</div>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><b>27.6</b><span>balls per life (unseen tables)</span></div>
+    <div class="stat"><b>~7×</b><span>its scripted teacher</span></div>
+    <div class="stat"><b>0</b><span>rewards for reaching, grasping or aiming</span></div>
+    <div class="stat"><b>1 GPU</b><span>a few hours per run</span></div>
+  </div>
+
+  <h2>How it thinks</h2>
+  <p>It is not a next-token model. It is a <b>world model</b>: a memory that learns to predict its own next moment (what it will see and feel) from what it does.
+    Its habits are learned <b>inside its own dreams</b>: it imagines 1.5 s ahead, many times per second, and moves toward the futures where its stomach is fuller.</p>
+  <div class="card">
+    <img class="media" src="/media/dream_t30_strip.png" alt="reality vs dream">
+    <div class="cap">Top: what really happened. Bottom: what its mind's eye dreamed would happen, 1.5 s ahead. The decoder is only a window for us: nothing flows back into the arm.</div>
+  </div>
+
+  <h2>The road</h2>
+  <div class="card">
+    <svg id="chart" viewBox="0 0 800 300" width="100%" role="img" aria-label="balls per life over training"></svg>
+    <div class="legend" id="legend"></div>
+    <div class="cap">Balls per life in its own training worlds, per run, against minutes of training. Each run starts from the best mind before it.</div>
+  </div>
+  <ol class="time">
+    <li class="fail"><div class="when">Night 4 (Nov 28)</div>Nothing works. The first "click" turns out to be a physics bug (the ball teleported into the claw). Then we find the mind was <b>blind to its own hunger</b>: 11 body numbers drowned next to 512 eye numbers. One small fix, and energy becomes readable (R² −.08 → .97).</li>
+    <li class="key"><div class="when">Nov 29, 05:35</div>For the first time it fetches, carries and scores on its own. A scripted arm shows it how (10% of tables), but the script is <b>never imitated</b>: those examples only teach the world model what is possible.</li>
+    <li class="win"><div class="when">Nov 29, 07:10</div><b>It beats its teacher</b> (3.6 vs 2.8 balls per life), then keeps climbing: 9.5, 14, 21. Replicated from scratch.</li>
+    <li class="win"><div class="when">Nov 29, evening</div>We take the examples away. The skill holds, and it gets better.</li>
+    <li class="key"><div class="when">Nov 30, 01:35</div>A per-muscle "thermostat" on randomness stops the wild swings between brilliant and broken. Result: the best arm ever, 27.6 balls per life.</li>
+    <li class="key"><div class="when">Nov 30, night</div>New worlds: a basket that moves after every score, two balls at once. It adapts to about its teacher's level within an hour.</li>
+  </ol>
+
+  <h2>What it sees</h2>
+  <div class="row" id="eyes"></div>
+  <div class="cap">Real eye frames, 64 × 64 pixels, upscaled. This is all the vision it has.</div>
+
+  <h2>Now: talking to it</h2>
+  <p>The next step: say a sentence (“put the purple cube in the basket”) and it does it, even with words it never heard (“lilac block”).
+    The sentence goes through a frozen text encoder (CLIP) and arrives as one more sense. Only the asked-for object feeds it. No word is ever explained to it.</p>
+  <div class="card">
+    <img class="media" src="/media/t34_language_arm.gif" alt="the language arm">
+    <div class="cap" id="langcap">The language arm in training. The white ring marks the object it is asked for.</div>
+  </div>
+  <div class="note" id="langstatus">Status: in progress.</div>
+
+  <p style="margin-top:28px"><a class="btn" href="/">Open the live arm →</a></p>
+</main>
+<script>
+const COLORS = ["#f0a63a","#5cc98a","#6aa8ff","#e46a5e","#c58af9","#5ad1d1","#e0d36a","#ff8fb1","#9aa4ae","#8fd16a","#d19a5a","#7f8cff"];
+async function chart() {
+  let data;
+  try { data = await (await fetch("/media/runs.json")).json(); } catch (e) { return; }
+  const runs = data.runs || data;
+  const names = Object.keys(runs).filter(n => (runs[n].learner || []).length > 1);
+  const svg = document.getElementById("chart"), W = 800, H = 300, L = 40, B = 26, T = 10, R = 10;
+  let maxX = 1, maxY = 1;
+  names.forEach(n => runs[n].learner.forEach(([x, y]) => { maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }));
+  maxY = Math.ceil(maxY / 5) * 5;
+  const sx = x => L + (W - L - R) * x / maxX, sy = y => H - B - (H - B - T) * y / maxY;
+  let g = "";
+  for (let y = 0; y <= maxY; y += 5) g += `<line x1="${L}" x2="${W-R}" y1="${sy(y)}" y2="${sy(y)}" stroke="#2a3038"/><text x="${L-6}" y="${sy(y)+4}" text-anchor="end">${y}</text>`;
+  for (let x = 0; x <= maxX; x += 60) g += `<text x="${sx(x)}" y="${H-8}" text-anchor="middle">${x} min</text>`;
+  const leg = [];
+  names.forEach((n, i) => {
+    const c = COLORS[i % COLORS.length];
+    const pts = runs[n].learner.map(([x, y]) => `${sx(x).toFixed(1)},${sy(y).toFixed(1)}`).join(" ");
+    g += `<polyline fill="none" stroke="${c}" stroke-width="1.6" points="${pts}"><title>${n}: ${runs[n].note || ""}</title></polyline>`;
+    leg.push(`<span><i style="background:${c}"></i>${n}</span>`);
+  });
+  svg.innerHTML = g;
+  document.getElementById("legend").innerHTML = leg.join("");
+}
+async function eyes() {
+  let files = [];
+  try { files = (await (await fetch("/media/index.json")).json()).eyes || []; } catch (e) {}
+  document.getElementById("eyes").innerHTML = files.map(f =>
+    `<div class="card" style="margin:0"><img class="media" src="/media/${f}" alt="${f}"><div class="cap">${f.replace(/\.png$/, "").replace(/_/g, " ")}</div></div>`).join("");
+}
+async function lang() {
+  try {
+    const s = await (await fetch("/media/index.json")).json();
+    if (s.lang_status) document.getElementById("langstatus").innerHTML = s.lang_status;
+    if (s.lang_caption) document.getElementById("langcap").innerHTML = s.lang_caption;
+  } catch (e) {}
+}
+chart(); eyes(); lang();
+</script>
+</body>
+</html>

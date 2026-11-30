@@ -554,6 +554,17 @@ def main():
                     self.send(about(q["mind"]))
                 elif u.path == "/api/curves":
                     self.send(dict(rows=curves(q["mind"])))
+                elif u.path == "/story":
+                    self.send((Path(__file__).parent / "story.html").read_bytes(), "text/html; charset=utf-8")
+                elif u.path.startswith("/media/"):
+                    # read-only: plain files from survive/media (no sub-folders, known types only)
+                    name = Path(u.path[len("/media/"):]).name
+                    types_ = {".gif": "image/gif", ".png": "image/png", ".json": "application/json", ".mp4": "video/mp4"}
+                    f = Path(__file__).parent / "media" / name
+                    if f.suffix in types_ and f.is_file():
+                        self.send(f.read_bytes(), types_[f.suffix])
+                    else:
+                        self.send_error(404)
                 else:
                     self.send_error(404)
             except Exception as e:  # noqa
