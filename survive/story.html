@@ -71,7 +71,7 @@
   <div class="card">
     <svg id="chart" viewBox="0 0 800 300" width="100%" role="img" aria-label="balls per life over training"></svg>
     <div class="legend" id="legend"></div>
-    <div class="cap">Balls per life in its own training worlds, per run, against minutes of training. Each run starts from the best mind before it.</div>
+    <div class="cap">Balls per life in its own training worlds, per run, against minutes of training. Most runs continue from an earlier mind (t25b started from zero, as a replication).</div>
   </div>
   <ol class="time">
     <li class="fail"><div class="when">Night 4 (Nov 28)</div>Nothing works. The first "click" turns out to be a physics bug (the ball teleported into the claw). Then we find the mind was <b>blind to its own hunger</b>: 11 body numbers drowned next to 512 eye numbers. One small fix, and energy becomes readable (R² −.08 → .97).</li>
@@ -104,14 +104,16 @@ async function chart() {
   try { data = await (await fetch("/media/runs.json")).json(); } catch (e) { return; }
   const runs = data.runs || data;
   const names = Object.keys(runs).filter(n => (runs[n].learner || []).length > 1);
-  const svg = document.getElementById("chart"), W = 800, H = 300, L = 40, B = 26, T = 10, R = 10;
+  const svg = document.getElementById("chart");
+  const W = Math.max(340, Math.min(800, svg.clientWidth || 800)), H = W < 500 ? 240 : 300, L = 34, B = 26, T = 10, R = 10;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   let maxX = 1, maxY = 1;
   names.forEach(n => runs[n].learner.forEach(([x, y]) => { maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }));
   maxY = Math.ceil(maxY / 5) * 5;
   const sx = x => L + (W - L - R) * x / maxX, sy = y => H - B - (H - B - T) * y / maxY;
   let g = "";
   for (let y = 0; y <= maxY; y += 5) g += `<line x1="${L}" x2="${W-R}" y1="${sy(y)}" y2="${sy(y)}" stroke="#2a3038"/><text x="${L-6}" y="${sy(y)+4}" text-anchor="end">${y}</text>`;
-  for (let x = 0; x <= maxX; x += 60) g += `<text x="${sx(x)}" y="${H-8}" text-anchor="middle">${x} min</text>`;
+  for (let x = 0; x <= maxX; x += (W < 500 ? 120 : 60)) g += `<text x="${sx(x)}" y="${H-8}" text-anchor="middle">${x} min</text>`;
   const leg = [];
   names.forEach((n, i) => {
     const c = COLORS[i % COLORS.length];
