@@ -206,7 +206,7 @@ def lambda_returns(r, c, v, gamma, lam):
 
 _MUS = ["e_push", "e_turn", "e_jump", "e_grip", "e_gaze", "e_aim", "e_reach"] if ACT == 7 else \
     (["e_yaw", "e_shoulder", "e_elbow", "e_wrist", "e_claw"] if ACT == 5 else [f"e_m{i}" for i in range(ACT)])
-METRICS = ["sen", "cont", "kl", "var", "cov", "estd", "eat", "me", "actor", "critic", "wb", "ret", "ent", "rgoal", "went", "goal", "entw", "gn",
+METRICS = ["sen", "cont", "kl", "var", "cov", "estd", "eat", "mat", "me", "actor", "critic", "wb", "ret", "ent", "rgoal", "went", "goal", "entw", "gn",
            *_MUS, "jv", "cur", "jr2", "dis_l"]
 
 
@@ -369,6 +369,7 @@ class Learner:
             tgt = img[:, ::k, :3].flatten(0, 1).float() / 255.0
             l_rec = ((pic - tgt).pow(2) * self._focus(tgt)).sum((-1, -2, -3)).mean()
             loss = loss + rw * l_rec
+        l_mat_log = torch.zeros((), device=h0.device)
         if getattr(m, "matter", None) is not None:
             # the eye alone guesses what its body will feel within the next second: food eaten
             # (energy rises only by eating) and harm (health falls). Its own feelings are the
@@ -384,6 +385,7 @@ class Learner:
                 pm = m.matter(mx).float()
             l_mat = ((pm - tgt) ** 2).sum(-1).mul(ok).sum() / ok.sum().clamp(min=1)
             loss = loss + getattr(a, "matter", 0.1) * l_mat
+            l_mat_log = l_mat
         l_eat = torch.zeros((), device=h0.device)
         if getattr(m, "eat", None) is not None:
             K = 15
@@ -394,7 +396,7 @@ class Learner:
                 pe = m.eat(feat[:, :-K]).float().squeeze(-1)
             l_eat = ((pe - tgt) ** 2 * ok).sum() / ok.sum().clamp(min=1)
             loss = loss + float(os.environ.get("EAT_W", "1")) * l_eat
-        met = torch.stack([l_sen, l_cont, dyn.mean(), var, cov, estd, l_eat]).detach()
+        met = torch.stack([l_sen, l_cont, dyn.mean(), var, cov, estd, l_eat, l_mat_log]).detach()
         return loss, hs.detach(), zs.detach(), met, emb.detach(), dyn.detach()
 
     # ------------------------------------------------ curiosity: the guessers learn what really came next
