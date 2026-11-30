@@ -380,7 +380,8 @@ class Learner:
             ok = (cf[:, K:] == cf[:, :-K]).float()                       # same life all the way
             tgt = torch.stack([(e1 - e0).clamp(min=0) * 3, (h0_ - h1).clamp(min=0) * 3], -1)
             with self._autocast():
-                pm = m.matter(emb[:, :-K]).float()
+                mx = emb[:, :-K] if gs is None else torch.cat([emb[:, :-K], gs[:, :-K].to(emb.dtype)], -1)
+                pm = m.matter(mx).float()
             l_mat = ((pm - tgt) ** 2).sum(-1).mul(ok).sum() / ok.sum().clamp(min=1)
             loss = loss + getattr(a, "matter", 0.1) * l_mat
         l_eat = torch.zeros((), device=h0.device)

@@ -55,7 +55,7 @@ def record(mind, res, dev, mode, n, seed=4242, bf16=True):
             if gd:
                 x = torch.cat([x, g.to(x.dtype)], -1)
             tr["value"].append(mind.critic(x).float().squeeze(-1))
-            tr["matter"].append(mind.matter(emb).float()[:, 0] if getattr(mind, "matter", None) is not None
+            tr["matter"].append(mind.matter(emb if not gd else torch.cat([emb, g.to(emb.dtype)], -1)).float()[:, 0] if getattr(mind, "matter", None) is not None
                                 else torch.zeros(n, device=dev))
             if ti % 5 == 0:
                 e_now = mind.sense_head(ft).float()[:, 0]

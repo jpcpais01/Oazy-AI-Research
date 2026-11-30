@@ -182,7 +182,9 @@ class Mind(nn.Module):
             # memory must hold WHAT was asked and WHAT is in the claw: this pulls the sentence into h.
             self.eat = mlp(FEAT, 1)
         if matter:      # what in this picture matters to the body: will I eat / get hurt within 1 s?
-            self.matter = nn.Sequential(nn.Linear(EMB, 256), nn.LayerNorm(256), nn.SiLU(), nn.Linear(256, 2))
+            # with GOAL_IN the eye's guess also hears the sentence: "will I eat soon, given what was asked?" can only be
+            # answered if the eye tells the objects' colours and shapes apart (t34: colour not even in the eye embedding)
+            self.matter = nn.Sequential(nn.Linear(EMB + GOAL_D, 256), nn.LayerNorm(256), nn.SiLU(), nn.Linear(256, 2))
 
     # --- the moment as 32 categorical slots
     @staticmethod
