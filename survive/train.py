@@ -123,34 +123,67 @@ class LongMemory:
     the world model forgets what food was worth, foraging fades further: a slow unlearning loop.
     """
 
-    def __init__(self, C, T, res, dev):
+    def __init__(self, C, T, res, dev, cpu=False):
+        """cpu=True: the clips live in (pinned) CPU RAM, so it can be ~10x bigger than on the GPU; batches are
+        gathered by a helper thread one update ahead and copied over asynchronously."""
         self.C, self.T, self.n, self.seen, self.dev = C, T, 0, 0, dev
         self.fresh = False
-        self.d = dict(img=torch.zeros(C, T, 6, res, res, dtype=torch.uint8, device=dev),
-                      sen=torch.zeros(C, T, SENSES, dtype=torch.float16, device=dev),
-                      act=torch.zeros(C, T, ACT, dtype=torch.float16, device=dev),
-                      first=torch.zeros(C, T, dtype=torch.bool, device=dev),
-                      cont=torch.zeros(C, T, dtype=torch.float16, device=dev),
-                      h0=torch.zeros(C, H_DIM, dtype=torch.float16, device=dev))
+        self.cpu = bool(cpu)
+        sd = torch.device("cpu") if self.cpu else dev
+        self.sdev = sd
+        self.d = dict(img=torch.zeros(C, T, 6, res, res, dtype=torch.uint8, device=sd),
+                      sen=torch.zeros(C, T, SENSES, dtype=torch.float16, device=sd),
+                      act=torch.zeros(C, T, ACT, dtype=torch.float16, device=sd),
+                      first=torch.zeros(C, T, dtype=torch.bool, device=sd),
+                      cont=torch.zeros(C, T, dtype=torch.float16, device=sd),
+                      h0=torch.zeros(C, H_DIM, dtype=torch.float16, device=sd))
+        self._next = None
+        self._thr = None
 
     def offer(self, b):
+        if self.cpu:
+            self._join()
+            b = {k: v.to("cpu") for k, v in b.items()}
         k = b["img"].shape[0]
         if self.n < self.C:                                   # filling up
             m = min(k, self.C - self.n)
-            slots = torch.arange(self.n, self.n + m, device=self.dev)
-            src = torch.arange(m, device=self.dev)
+            slots = torch.arange(self.n, self.n + m, device=self.sdev)
+            src = torch.arange(m, device=self.sdev)
             self.n += m
         else:
-            r = (torch.rand(k, device=self.dev) * (self.seen + torch.arange(1, k + 1, device=self.dev))).long()
+            r = (torch.rand(k, device=self.sdev) * (self.seen + torch.arange(1, k + 1, device=self.sdev))).long()
             keep = r < self.C
             slots, src = r[keep], keep.nonzero().squeeze(1)
         self.seen += k
         for key, v in self.d.items():
             v[slots] = b[key][src].to(v.dtype)
 
+    def _gather(self, bs):
+        i = torch.randint(0, self.n, (bs,), device=self.sdev)
+        if not self.cpu:
+            return {k: v[i] for k, v in self.d.items()}
+        pin = torch.cuda.is_available() and self.dev.type == "cuda"
+        return {k: (v[i].pin_memory() if pin else v[i]) for k, v in self.d.items()}
+
+    def _join(self):
+        if self._thr is not None:
+            self._thr.join()
+            self._thr = None
+
     def sample(self, bs):
-        i = torch.randint(0, self.n, (bs,), device=self.dev)
-        out = {k: (v[i] if k in ("img", "first") else v[i].float()) for k, v in self.d.items()}
+        if self.cpu:
+            import threading
+            self._join()
+            raw = self._next if (self._next is not None and self._next["img"].shape[0] == bs) else self._gather(bs)
+            out = {k: v.to(self.dev, non_blocking=True) for k, v in raw.items()}
+            def work():
+                self._next = self._gather(bs)
+            self._next = None
+            self._thr = threading.Thread(target=work, daemon=True)
+            self._thr.start()
+        else:
+            out = self._gather(bs)
+        out = {k: (v if k in ("img", "first") else v.float()) for k, v in out.items()}
         if self.fresh:
             # the stored memory is from a mind that may be hours old: start the clip from an empty
             # memory instead (as at birth), not from a state today's mind never makes
@@ -792,6 +825,7 @@ def main():
     ap.add_argument("--seq", type=int, default=32)
     ap.add_argument("--replay-gb", type=float, default=8.0)
     ap.add_argument("--long", type=float, default=0.5, help="share of replay memory kept as clips from the whole life (0 = off)")
+    ap.add_argument("--long-cpu-gb", type=float, default=0, help="long memory in pinned CPU RAM of this size (GB; 0 = on the GPU inside --replay-gb). The GPU budget then all goes to the recent buffer")
     ap.add_argument("--recon", type=float, default=0.0, help="weight of redrawing the left eye from the inner state (0 = off; 1 = Dreamer scale)")
     ap.add_argument("--recon-focus", type=float, default=0.0, help="weight pixels that differ from the batch mean picture up to 1+F times (0 = plain)")
     ap.add_argument("--recon-stride", type=int, default=2)
@@ -865,12 +899,14 @@ def main():
     print(f"mind: {sum(p.numel() for p in mind.parameters()) / 1e6:.1f}M parameters, eyes {a.res} px", flush=True)
     world = World(a.envs, dev, mode="train", seed=a.seed, compile=bool(a.compile), rooms=a.rooms)
     per = 6 * a.res * a.res + SENSES * 2 + ACT * 2 + 2 + H_DIM * 2
-    cap = max(a.seq * 4, int(a.replay_gb * (1 - a.long) * 1e9 / (per * a.envs)))
+    gpu_short = a.replay_gb * (1 - a.long) if a.long_cpu_gb <= 0 else a.replay_gb   # with a CPU long memory the whole GPU budget is the recent buffer
+    cap = max(a.seq * 4, int(gpu_short * 1e9 / (per * a.envs)))
     print(f"replay: {cap} steps per world ({cap / 10:.0f} s), {cap * a.envs / 1e6:.2f}M moments", flush=True)
     rb = Replay(cap, a.envs, a.res, dev, emotion=a.emotion)
     lm = None
     if a.long > 0:
-        lm = LongMemory(int(a.replay_gb * a.long * 1e9 / (per * a.seq)), a.seq, a.res, dev)
+        gb = a.long_cpu_gb if a.long_cpu_gb > 0 else a.replay_gb * a.long
+        lm = LongMemory(int(gb * 1e9 / (per * a.seq)), a.seq, a.res, dev, cpu=a.long_cpu_gb > 0)
         lm.fresh = bool(a.long_fresh)
         print(f"long memory: {lm.C} clips of {a.seq} steps from the whole life", flush=True)
     learner = Learner(mind, a)
