@@ -176,6 +176,11 @@ class Mind(nn.Module):
         self.jump = nn.ModuleDict({str(k): mlp(H_DIM, H_DIM + 2) for k in self.jump_sizes})
         if curious:     # curiosity (Plan2Explore): a few small guessers of the next moment; where they disagree, it doesn't know yet
             self.disag = nn.ModuleList([mlp(FEAT + ACT, 512 + SENSES, hid=256) for _ in range(int(curious))])   # guess the next eye summary (eye_in(emb)) AND the next body feelings (touch!)
+        if int(os.environ.get("EAT_HEAD", "0")):
+            # EAT_HEAD=1: from the inner state alone, how much energy will it gain in the next ~1.5 s? Its own body
+            # is the teacher (like "matter"). In language worlds only the asked object feeds, so to answer the
+            # memory must hold WHAT was asked and WHAT is in the claw: this pulls the sentence into h.
+            self.eat = mlp(FEAT, 1)
         if matter:      # what in this picture matters to the body: will I eat / get hurt within 1 s?
             self.matter = nn.Sequential(nn.Linear(EMB, 256), nn.LayerNorm(256), nn.SiLU(), nn.Linear(256, 2))
 
@@ -290,6 +295,23 @@ def make_mind(args, res=None):
     """A Mind shaped as the run's args say (args: dict)."""
     return Mind(res or args["res"], args.get("intent", 0), args.get("g_slots", G_SLOTS), args.get("g_cls", G_CLS),
                 bool(args.get("matter", 0)), args.get("jumps", ""), int(args.get("curious", 0)))
+
+
+def reinit_goal(mind, scale=1.0):
+    """Fresh random weights for the sentence columns of the muscles, critics and memory update (they start at
+    zero when loaded from a deaf mind and then barely grew in t33)."""
+    if not GOAL_D:
+        return []
+    done = []
+    for name in ("actor", "critic", "slow_critic", "img_in"):
+        lin = getattr(mind, name)[0]
+        b = scale / lin.in_features ** 0.5
+        with torch.no_grad():
+            lin.weight[:, -GOAL_D:].uniform_(-b, b)
+        done.append(name)
+    with torch.no_grad():                   # the slow critic starts as a copy of the critic, as at birth
+        mind.slow_critic[0].weight[:, -GOAL_D:].copy_(mind.critic[0].weight[:, -GOAL_D:])
+    return done
 
 
 def load_mind(mind, sd):

@@ -206,7 +206,7 @@ def lambda_returns(r, c, v, gamma, lam):
 
 _MUS = ["e_push", "e_turn", "e_jump", "e_grip", "e_gaze", "e_aim", "e_reach"] if ACT == 7 else \
     (["e_yaw", "e_shoulder", "e_elbow", "e_wrist", "e_claw"] if ACT == 5 else [f"e_m{i}" for i in range(ACT)])
-METRICS = ["sen", "cont", "kl", "var", "cov", "estd", "me", "actor", "critic", "wb", "ret", "ent", "rgoal", "went", "goal", "entw", "gn",
+METRICS = ["sen", "cont", "kl", "var", "cov", "estd", "eat", "me", "actor", "critic", "wb", "ret", "ent", "rgoal", "went", "goal", "entw", "gn",
            *_MUS, "jv", "cur", "jr2", "dis_l"]
 
 
@@ -383,7 +383,17 @@ class Learner:
                 pm = m.matter(emb[:, :-K]).float()
             l_mat = ((pm - tgt) ** 2).sum(-1).mul(ok).sum() / ok.sum().clamp(min=1)
             loss = loss + getattr(a, "matter", 0.1) * l_mat
-        met = torch.stack([l_sen, l_cont, dyn.mean(), var, cov, estd]).detach()
+        l_eat = torch.zeros((), device=h0.device)
+        if getattr(m, "eat", None) is not None:
+            K = 15
+            cf = torch.cumsum(first.float(), 1)
+            ok = (cf[:, K:] == cf[:, :-K]).float()                       # same life all the way
+            tgt = (sen[:, K:, 0] - sen[:, :-K, 0]).clamp(min=0) * 3        # energy gained within K steps (eating only)
+            with self._autocast():
+                pe = m.eat(feat[:, :-K]).float().squeeze(-1)
+            l_eat = ((pe - tgt) ** 2 * ok).sum() / ok.sum().clamp(min=1)
+            loss = loss + float(os.environ.get("EAT_W", "1")) * l_eat
+        met = torch.stack([l_sen, l_cont, dyn.mean(), var, cov, estd, l_eat]).detach()
         return loss, hs.detach(), zs.detach(), met, emb.detach(), dyn.detach()
 
     # ------------------------------------------------ curiosity: the guessers learn what really came next
@@ -895,6 +905,9 @@ def main():
         from .model import load_mind
         load_mind(mind, torch.load(a.init, map_location=dev)["mind"])
         print("init from", a.init, flush=True)
+        if float(os.environ.get("GOAL_REINIT", "0")) > 0:
+            from .model import reinit_goal
+            print("goal columns re-initialised:", reinit_goal(mind, float(os.environ["GOAL_REINIT"])), flush=True)
     mind.ent_squash = bool(a.ent_squash)
     print(f"mind: {sum(p.numel() for p in mind.parameters()) / 1e6:.1f}M parameters, eyes {a.res} px", flush=True)
     world = World(a.envs, dev, mode="train", seed=a.seed, compile=bool(a.compile), rooms=a.rooms)
