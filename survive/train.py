@@ -221,7 +221,11 @@ class Learner:
         # energy, health and hunger (3 of 31 numbers, changing by ~0.001 a step), so in the plain sum
         # the loud intensity/ear numbers drown them (--body-w > 1 weights those three up)
         self.sen_w = torch.ones(SENSES, device=dev)
-        self.sen_w[[0, 1, 30] if SENSES > 30 else [0, 1]] = float(getattr(args, "body_w", 1.0))   # energy, health, hunger
+        if SENSES == 11 + int(os.environ.get("LANG_D", "32")) and os.environ.get("LANG_WORLD", "0") == "1":
+            self.sen_w[11:] = float(os.environ.get("LANG_SEN_W", "1"))   # the heard sentence: how much the memory must re-say it
+            self.sen_w[[0, 1]] = float(getattr(args, "body_w", 1.0))
+        else:
+            self.sen_w[[0, 1, 30] if SENSES > 30 else [0, 1]] = float(getattr(args, "body_w", 1.0))   # energy, health, hunger
         self.ret_lo = torch.zeros((), device=dev)
         self.ret_hi = torch.zeros((), device=dev)
         self.first_call = True
