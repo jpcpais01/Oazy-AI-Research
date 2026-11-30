@@ -1030,9 +1030,11 @@ def main():
         if now - last_save >= a.save_every * 60 or done_time:
             tag = f"mind_{int(round(el))}min.pt"
             ckpt = dict(mind=mind.state_dict(), args=vars(a), minutes=el, updates=updates,
-                        frames=updates * a.batch * a.seq, learner=learner.state())
-            torch.save(ckpt, out / tag)
-            torch.save(ckpt, out / "mind_last.pt")
+                        frames=updates * a.batch * a.seq)
+            torch.save(ckpt, out / tag)                     # periodic saves: the mind only (~60 MB)
+            ckpt["learner"] = learner.state()               # the learner state (Adam moments: ~3x the mind) only in
+            torch.save(ckpt, out / "mind_last.pt.tmp")      # mind_last, written atomically (t34 died on a full disk)
+            os.replace(out / "mind_last.pt.tmp", out / "mind_last.pt")
             del ckpt
             print(f"saved {tag}", flush=True)
             last_save = now
